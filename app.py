@@ -15866,18 +15866,18 @@ setInterval(function(){if(!document.hidden)load();},5000);
         e1 = tk.Frame(self._strat_edit_frame, bg="#0F1724")
         e1.pack(fill="x", pady=(1, 3))
         tk.Label(e1, text="S1 科创50 MA", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#0F1724").pack(side="left")
-        tk.Entry(e1, textvariable=self._strat_s1_period_var, width=5, font=(MONO_FAMILY, 9), fg=UI_TEXT, bg=UI_CARD, relief="flat").pack(side="left", padx=(2, 4))
+        self._entry_with_return(e1, self._strat_s1_period_var, 5, MONO_FAMILY).pack(side="left", padx=(2, 4))
         ttk.Combobox(e1, textvariable=self._strat_s1_days_var, values=tuple(str(i) for i in range(1, 11)), state="readonly", width=3, font=(FONT_FAMILY, 8)).pack(side="left")
         tk.Label(e1, text="日收线上", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#0F1724").pack(side="left", padx=(2, 14))
         tk.Label(e1, text="S2 板块", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#0F1724").pack(side="left")
-        tk.Entry(e1, textvariable=self._strat_s2_board_var, width=11, font=(FONT_FAMILY, 9), fg=UI_TEXT, bg=UI_CARD, relief="flat").pack(side="left", padx=(2, 4))
+        self._entry_with_return(e1, self._strat_s2_board_var, 11, FONT_FAMILY).pack(side="left", padx=(2, 4))
         ttk.Combobox(e1, textvariable=self._strat_s2_days_var, values=tuple(str(i) for i in range(1, 11)), state="readonly", width=3, font=(FONT_FAMILY, 8)).pack(side="left")
         tk.Label(e1, text="日净流入", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#0F1724").pack(side="left", padx=(2, 0))
 
         e2 = tk.Frame(self._strat_edit_frame, bg="#0F1724")
         e2.pack(fill="x", pady=(1, 3))
         tk.Label(e2, text="S3 成交额≥", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#0F1724").pack(side="left")
-        tk.Entry(e2, textvariable=self._strat_turnover_var, width=6, font=(MONO_FAMILY, 9), fg=UI_TEXT, bg=UI_CARD, relief="flat").pack(side="left", padx=(2, 3))
+        self._entry_with_return(e2, self._strat_turnover_var, 6, MONO_FAMILY).pack(side="left", padx=(2, 3))
         tk.Label(e2, text="万亿  连续", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#0F1724").pack(side="left")
         ttk.Combobox(e2, textvariable=self._strat_s3_days_var, values=tuple(str(i) for i in range(1, 11)), state="readonly", width=3, font=(FONT_FAMILY, 8)).pack(side="left", padx=(2, 3))
         tk.Label(e2, text="日  上涨口径", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#0F1724").pack(side="left")
@@ -15895,8 +15895,25 @@ setInterval(function(){if(!document.hidden)load();},5000);
         self._strat_s1_lbl = tk.Label(scard, textvariable=self._strat_s1_var, font=(FONT_FAMILY, 8), fg="#C7D3E3", bg=UI_SUBTLE, anchor="w", padx=10)
         self._strat_s2_lbl = tk.Label(scard, textvariable=self._strat_s2_var, font=(FONT_FAMILY, 8), fg="#C7D3E3", bg=UI_SUBTLE, anchor="w", padx=10)
         self._strat_s3_lbl = tk.Label(scard, textvariable=self._strat_s3_var, font=(FONT_FAMILY, 8), fg="#C7D3E3", bg=UI_SUBTLE, anchor="w", padx=10)
-        for lbl in (self._strat_s1_lbl, self._strat_s2_lbl, self._strat_s3_lbl):
-            lbl.pack(fill="x", pady=(0, 1))
+        self._strat_s1_lbl.pack(fill="x", pady=(0, 1))
+        self._strat_s2_lbl.pack(fill="x", pady=(0, 1))
+        s3_row = tk.Frame(scard, bg=UI_SUBTLE)
+        s3_row.pack(fill="x", pady=(0, 1))
+        self._strat_s3_row = s3_row
+        self._strat_s3_lbl.pack_forget()
+        self._strat_s3_lbl.pack(in_=s3_row, side="left", padx=0)
+        inline_box = tk.Frame(s3_row, bg=UI_SUBTLE)
+        inline_box.pack(side="right", padx=(4, 10))
+        tk.Label(inline_box, text="阈值可改:", font=(FONT_FAMILY, 8), fg="#7CC4FF", bg=UI_SUBTLE).pack(side="left")
+        self._strat_inline_entry = tk.Entry(inline_box, textvariable=self._strat_turnover_var, width=6, font=(MONO_FAMILY, 9, "bold"), fg="#FFFFFF", bg="#1B3B63", insertbackground="#FFFFFF", relief="flat", highlightthickness=1, highlightbackground="#4DA3FF", cursor="xterm")
+        self._strat_inline_entry.pack(side="left", padx=(4, 2), ipady=1)
+        self._strat_inline_entry.bind("<Return>", self._save_strategy_params)
+        self._strat_inline_entry.bind("<FocusOut>", self._on_inline_turnover_focus_out)
+        tk.Label(inline_box, text="万亿", font=(FONT_FAMILY, 8), fg="#7CC4FF", bg=UI_SUBTLE).pack(side="left")
+        ok_btn = tk.Button(inline_box, text="确定", command=self._save_strategy_params, font=(FONT_FAMILY, 8, "bold"), bg="#2478E5", fg="#FFFFFF", activebackground="#3588F5", activeforeground="#FFFFFF", relief="flat", bd=0, cursor="hand2", padx=8, pady=1)
+        ok_btn.pack(side="left", padx=(4, 0))
+        self._strat_inline_ok_btn = ok_btn
+        self._strat_s3_lbl.bind("<Button-1>", lambda _e: self._focus_inline_turnover())
 
         self._strat_add_advice_var = tk.StringVar(value="加仓建议：正在拉取条件数据…")
         self._strat_add_lbl = tk.Label(scard, textvariable=self._strat_add_advice_var, font=(FONT_FAMILY, 9, "bold"), fg="#7CC4FF", bg=UI_SUBTLE, anchor="w", padx=10)
@@ -16334,16 +16351,38 @@ setInterval(function(){if(!document.hidden)load();},5000);
     def _on_strategy_turnover_changed(self, _event=None):
         return self._save_strategy_params()
 
+    def _entry_with_return(self, parent, var, width: int, font_family: str):
+        e = tk.Entry(parent, textvariable=var, width=width, font=(font_family, 9), fg=UI_TEXT, bg=UI_CARD, insertbackground=UI_PRIMARY, relief="flat", highlightthickness=1, highlightbackground=UI_BORDER)
+        e.bind("<Return>", self._save_strategy_params)
+        return e
+
+    def _focus_inline_turnover(self):
+        if hasattr(self, "_strat_inline_entry") and self._strat_inline_entry.winfo_exists():
+            self._strat_inline_entry.focus_set()
+            self._strat_inline_entry.selection_range(0, "end")
+            return "break"
+
+    def _on_inline_turnover_focus_out(self, _event=None):
+        try:
+            cur = float(str(self._strat_turnover_var.get()).strip())
+        except (ValueError, tk.TclError):
+            sp = self._strategy_alert_prefs()
+            self._strat_turnover_var.set(f"{float(sp['turnover_wan']):g}")
+            return
+        sp = self._strategy_alert_prefs()
+        if abs(cur - float(sp.get("turnover_wan", 1.4))) > 1e-9:
+            self._save_strategy_params()
+
     def _toggle_strategy_edit_panel(self) -> None:
         if not hasattr(self, "_strat_edit_frame"):
             return
         self._strat_edit_open = not self._strat_edit_open
         if self._strat_edit_open:
-            for lbl in (self._strat_s1_lbl, self._strat_s2_lbl, self._strat_s3_lbl):
-                lbl.pack_forget()
+            for wdg in (self._strat_s1_lbl, self._strat_s2_lbl, self._strat_s3_row):
+                wdg.pack_forget()
             self._strat_edit_frame.pack(fill="x", padx=10, pady=(2, 5))
-            for lbl in (self._strat_s1_lbl, self._strat_s2_lbl, self._strat_s3_lbl):
-                lbl.pack(fill="x", pady=(0, 1))
+            for wdg in (self._strat_s1_lbl, self._strat_s2_lbl, self._strat_s3_row):
+                wdg.pack(fill="x", pady=(0, 1))
             self._strat_edit_btn.configure(text="收起参数 ▴")
         else:
             self._strat_edit_frame.pack_forget()
