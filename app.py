@@ -12196,7 +12196,7 @@ setInterval(function(){if(!document.hidden)load();},5000);
         try:
             return {
                 "ok": True, "time": datetime.now().strftime("%H:%M:%S"),
-                "build_marker": "cs_crowd_v1",
+                "build_marker": "cs_gauge_v2",
                 "running": bool(getattr(self, "_strat_alert_running", False)),
                 "cs_data": getattr(self, "_cs_last_data", None),
                 "prefs": self._strategy_alert_prefs(),
@@ -17028,73 +17028,99 @@ setInterval(function(){if(!document.hidden)load();},5000);
         sec.grid(row=1, column=0, sticky="nsew", padx=0, pady=0)
         self._cs_sec_outer = sec
 
+        # 标题栏：只放折叠标题 + 刷新按钮，保持干净
         head = tk.Frame(sec, bg="#142A2B", highlightthickness=1, highlightbackground="#24504E", padx=10)
         head.pack(fill="x", padx=10, pady=(4, 2))
         self._cs_fold_lbl = tk.Label(head, text="", font=(FONT_FAMILY, 9, "bold"), fg="#4CD2D0", bg="#142A2B", cursor="hand2")
         self._cs_fold_lbl.pack(side="left", pady=5)
         self._cs_fold_lbl.bind("<Button-1>", lambda _e: self._toggle_cs_section())
-
         self._button(head, "刷新情绪/拥挤度", lambda: self._cs_tick(force=True), kind="secondary", small=True, height=25).pack(side="right", padx=(4, 0), pady=3)
-        self._cs_save_param_btn = self._button(head, "保存阈值", self._save_cs_params, kind="secondary", small=True, height=25)
-        self._cs_save_param_btn.pack(side="right", padx=(0, 4), pady=3)
-        tk.Label(head, text="拥挤≥", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#142A2B").pack(side="right")
-        e_th = tk.Entry(head, textvariable=self._cs_th_var, width=5, font=(MONO_FAMILY, 9), fg="#FFFFFF", bg=UI_CARD, relief="flat", highlightthickness=1, highlightbackground="#4DA3FF")
-        e_th.pack(side="right", padx=(2, 8), ipady=1)
-        e_th.bind("<Return>", self._save_cs_params)
-        tk.Label(head, text="冰点≤", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#142A2B").pack(side="right")
-        e_low = tk.Entry(head, textvariable=self._cs_low_var, width=4, font=(MONO_FAMILY, 9), fg="#FFFFFF", bg=UI_CARD, relief="flat", highlightthickness=1, highlightbackground="#4DA3FF")
-        e_low.pack(side="right", padx=(2, 4), ipady=1)
-        e_low.bind("<Return>", self._save_cs_params)
-        self._cs_th_entry = e_th
-        self._cs_low_entry = e_low
 
         body = tk.Frame(sec, bg="#122024", highlightthickness=1, highlightbackground="#24504E")
         self._cs_sec_body = body
 
+        # 第一行：预警开关 + 静音 + 状态文字
         ctrl = tk.Frame(body, bg="#122024", padx=10)
-        ctrl.pack(fill="x", pady=(5, 3))
-        self._cs_senti_btn = tk.Button(ctrl, text="", command=lambda: self._toggle_cs_switch("senti_on"), relief="flat", bd=0, cursor="hand2", font=(FONT_FAMILY, 8, "bold"), padx=9, pady=3)
-        self._cs_senti_btn.pack(side="left", padx=(0, 5))
-        self._cs_crowd_btn = tk.Button(ctrl, text="", command=lambda: self._toggle_cs_switch("crowd_on"), relief="flat", bd=0, cursor="hand2", font=(FONT_FAMILY, 8, "bold"), padx=9, pady=3)
-        self._cs_crowd_btn.pack(side="left", padx=(0, 6))
+        ctrl.pack(fill="x", pady=(6, 3))
+        self._cs_senti_btn = tk.Button(ctrl, text="", command=lambda: self._toggle_cs_switch("senti_on"), relief="flat", bd=0, cursor="hand2", font=(FONT_FAMILY, 8, "bold"), padx=10, pady=3)
+        self._cs_senti_btn.pack(side="left", padx=(0, 6))
+        self._cs_crowd_btn = tk.Button(ctrl, text="", command=lambda: self._toggle_cs_switch("crowd_on"), relief="flat", bd=0, cursor="hand2", font=(FONT_FAMILY, 8, "bold"), padx=10, pady=3)
+        self._cs_crowd_btn.pack(side="left", padx=(0, 8))
         tk.Checkbutton(
-            ctrl, text="静音", variable=self._cs_muted_var, command=self._on_cs_muted_changed,
+            ctrl, text="静音(只记触发记录不响铃)", variable=self._cs_muted_var, command=self._on_cs_muted_changed,
             font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#122024", selectcolor=UI_CARD,
             activebackground="#122024", activeforeground=UI_TEXT, bd=0, highlightthickness=0,
         ).pack(side="left")
-        self._cs_status_var = tk.StringVar(value="大盘情绪与拥挤度准备中（冰点≤20易反弹 · 拥挤≥85防变盘）")
+        self._cs_status_var = tk.StringVar(value="准备中（冰点≤20易反弹 · 拥挤≥85防变盘）")
         tk.Label(ctrl, textvariable=self._cs_status_var, font=(FONT_FAMILY, 8), fg="#7CC4FF", bg="#122024").pack(side="right")
+
+        # 第二行：阈值设置栏（标签在前、输入框在后，清晰从左往右读）
+        param_bar = tk.Frame(body, bg="#16262B", padx=10, pady=4)
+        param_bar.pack(fill="x", padx=10, pady=(0, 4))
+        tk.Label(param_bar, text="预警阈值设置：", font=(FONT_FAMILY, 9, "bold"), fg="#4CD2D0", bg="#16262B").pack(side="left", padx=(0, 8))
+        tk.Label(param_bar, text="大盘情绪温度低于或等于", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#16262B").pack(side="left")
+        e_low = tk.Entry(param_bar, textvariable=self._cs_low_var, width=5, font=(MONO_FAMILY, 10, "bold"), fg="#7CC4FF", bg=UI_CARD, relief="flat", highlightthickness=1, highlightbackground="#4DA3FF", justify="center")
+        e_low.pack(side="left", padx=(4, 2), ipady=1)
+        e_low.bind("<Return>", self._save_cs_params)
+        self._cs_low_entry = e_low
+        tk.Label(param_bar, text="分时触发【冰点反弹】预警", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#16262B").pack(side="left", padx=(0, 18))
+
+        tk.Label(param_bar, text="板块拥挤度高于或等于", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#16262B").pack(side="left")
+        e_th = tk.Entry(param_bar, textvariable=self._cs_th_var, width=5, font=(MONO_FAMILY, 10, "bold"), fg="#FF7585", bg=UI_CARD, relief="flat", highlightthickness=1, highlightbackground="#4DA3FF", justify="center")
+        e_th.pack(side="left", padx=(4, 2), ipady=1)
+        e_th.bind("<Return>", self._save_cs_params)
+        self._cs_th_entry = e_th
+        tk.Label(param_bar, text="时触发【过度拥挤变盘】预警", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#16262B").pack(side="left", padx=(0, 10))
+        self._cs_save_param_btn = self._button(param_bar, "保存阈值", self._save_cs_params, kind="primary", small=True, height=24)
+        self._cs_save_param_btn.pack(side="left")
+        tk.Label(param_bar, text="（改完按回车也可以保存）", font=(FONT_FAMILY, 8), fg=UI_MUTED, bg="#16262B").pack(side="left", padx=(6, 0))
 
         mid = tk.Frame(body, bg="#122024", padx=10)
         mid.pack(fill="both", expand=True)
-        mid.columnconfigure(0, weight=0, minsize=300)
+        mid.columnconfigure(0, weight=0, minsize=340)
         mid.columnconfigure(1, weight=1)
         mid.rowconfigure(0, weight=1)
 
-        # 左侧：情绪温度大卡
-        lbox = tk.Frame(mid, bg="#0D171A", highlightthickness=1, highlightbackground=UI_BORDER, padx=10, pady=8)
+        # 左侧：情绪温度大卡 + 刻度尺 + 判断依据
+        lbox = tk.Frame(mid, bg="#0D171A", highlightthickness=1, highlightbackground=UI_BORDER, padx=12, pady=8)
         lbox.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        self._cs_score_var = tk.StringVar(value="情绪温度 --")
+        self._cs_score_var = tk.StringVar(value="情绪温度 -- 分")
         self._cs_score_lbl = tk.Label(lbox, textvariable=self._cs_score_var, font=(FONT_FAMILY, 18, "bold"), fg="#7CC4FF", bg="#0D171A", anchor="w")
-        self._cs_score_lbl.pack(anchor="w")
+        self._cs_score_lbl.pack(fill="x")
         self._cs_band_var = tk.StringVar(value="正在计算涨跌家数、涨跌停与超卖指标…")
-        self._cs_band_lbl = tk.Label(lbox, textvariable=self._cs_band_var, font=(FONT_FAMILY, 9, "bold"), fg="#C7D3E3", bg="#0D171A", anchor="w", justify="left", wraplength=270)
-        self._cs_band_lbl.pack(fill="x", pady=(4, 4))
+        self._cs_band_lbl = tk.Label(lbox, textvariable=self._cs_band_var, font=(FONT_FAMILY, 9, "bold"), fg="#C7D3E3", bg="#0D171A", anchor="w", justify="left", wraplength=315)
+        self._cs_band_lbl.pack(fill="x", pady=(3, 4))
+
+        # 0~100 刻度条（Canvas 绘制，分区着色 + 当前位置指针）
+        self._cs_gauge = tk.Canvas(lbox, height=34, bg="#0D171A", highlightthickness=0, bd=0)
+        self._cs_gauge.pack(fill="x", pady=(0, 4))
+        self._cs_gauge.bind("<Configure>", lambda _e: self._draw_cs_gauge())
+        self._cs_score_value = None
+
         self._cs_breadth_var = tk.StringVar(value="涨跌家数：--")
         self._cs_idx_var = tk.StringVar(value="指数动能 / RSI14：--")
-        tk.Label(lbox, textvariable=self._cs_breadth_var, font=(FONT_FAMILY, 8), fg="#AFC0D6", bg="#0D171A", anchor="w").pack(fill="x", pady=(2, 1))
-        tk.Label(lbox, textvariable=self._cs_idx_var, font=(FONT_FAMILY, 8), fg="#AFC0D6", bg="#0D171A", anchor="w").pack(fill="x", pady=(0, 4))
-        tk.Label(lbox, text="原理：冰点(≤阈值)代表恐慌超卖、易反弹；分数越低越冰。", font=(FONT_FAMILY, 7), fg=UI_MUTED, bg="#0D171A", anchor="w").pack(fill="x", side="bottom")
+        tk.Label(lbox, textvariable=self._cs_breadth_var, font=(FONT_FAMILY, 8), fg="#D5E0F0", bg="#0D171A", anchor="w").pack(fill="x", pady=(1, 1))
+        tk.Label(lbox, textvariable=self._cs_idx_var, font=(FONT_FAMILY, 8), fg="#D5E0F0", bg="#0D171A", anchor="w").pack(fill="x", pady=(0, 5))
 
-        # 右侧：自选相关板块拥挤度表 + 手动增删板块
+        # 判断依据说明框
+        basis_box = tk.Frame(lbox, bg="#13232C", highlightthickness=1, highlightbackground="#24435C", padx=8, pady=5)
+        basis_box.pack(fill="x", side="bottom")
+        tk.Label(basis_box, text="【冰点判断依据】", font=(FONT_FAMILY, 8, "bold"), fg="#7CC4FF", bg="#13232C", anchor="w").pack(fill="x")
+        tk.Label(
+            basis_box,
+            text="由4项加权合成0~100分：①涨跌家数占比35%（跌得越广越冰）②涨跌停家数差20%（跌停越多越冰）③四大指数平均涨跌幅25% ④上证RSI14强弱指标20%（数值越低越超卖）。\n分数越低越恐慌：≤你设的冰点线(默认20)为「冰点」，≤12为「极度冰点」，都是超卖后容易触发超跌反弹的区域；≥80则为过热亢奋防退潮。",
+            font=(FONT_FAMILY, 8), fg="#B8C7DC", bg="#13232C", anchor="w", justify="left", wraplength=310,
+        ).pack(fill="x", pady=(2, 0))
+
+        # 右侧：自选相关板块拥挤度表 + 判断依据 + 手动增删
         rbox = tk.Frame(mid, bg="#122024")
         rbox.grid(row=0, column=1, sticky="nsew")
         rbox.rowconfigure(0, weight=1)
         rbox.columnconfigure(0, weight=1)
 
-        ccols = ["name", "watch", "crowd", "level", "change_pct", "turnover_rate", "change_d20", "main_inflow"]
-        cheads = ["监控板块", "对应自选", "拥挤度", "状态", "今日", "换手率", "20日", "主力净流入"]
-        cws = [84, 96, 52, 112, 60, 58, 56, 84]
+        ccols = ["name", "watch", "crowd", "level", "change_pct", "turnover_rate", "volume_ratio", "change_d20", "main_inflow"]
+        cheads = ["监控板块", "对应自选", "拥挤度", "拥挤状态", "今日涨幅", "换手率", "量比", "20日涨幅", "主力净流入"]
+        cws = [82, 92, 50, 112, 60, 54, 46, 64, 82]
         holder = tk.Frame(rbox, bg="#122024")
         holder.grid(row=0, column=0, sticky="nsew")
         self.cs_tree = self._pro_tree(holder, ccols, cheads, cws, selectmode="browse")
@@ -17102,21 +17128,69 @@ setInterval(function(){if(!document.hidden)load();},5000);
         self.cs_tree.tag_configure("crowd_warm", foreground="#F5B544")
         self.cs_tree.tag_configure("crowd_calm", foreground="#D5E0F0")
 
+        # 拥挤度判断依据说明条（放在表格下方，直观对照每一列）
+        cbasis = tk.Frame(rbox, bg="#1E1B24", highlightthickness=1, highlightbackground="#4A3045", padx=8, pady=4)
+        cbasis.grid(row=2, column=0, sticky="ew", pady=(4, 0))
+        tk.Label(cbasis, text="【拥挤度判断依据】", font=(FONT_FAMILY, 8, "bold"), fg="#FF9AA8", bg="#1E1B24", anchor="w").pack(side="left", padx=(0, 6))
+        tk.Label(
+            cbasis,
+            text="拥挤度(0~100)=成交额排名分位30%(钱越扎堆越高) + 换手率25%(8%封顶) + 量比20%(相对平时放量) + 20日涨幅25%(短线涨太多透支)。分数≥阈值(默认85)即「过度拥挤」——买的人多到拥挤不堪，容易分歧变盘；若同时主力净流出或当天下跌，标「变盘风险」。",
+            font=(FONT_FAMILY, 8), fg="#D8C8D0", bg="#1E1B24", anchor="w", justify="left", wraplength=680,
+        ).pack(side="left", fill="x", expand=True)
+
         bar = tk.Frame(rbox, bg="#122024")
-        bar.grid(row=1, column=0, sticky="ew", pady=(3, 0))
-        tk.Label(bar, text="加板块监控:", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#122024").pack(side="left")
-        e_add = tk.Entry(bar, textvariable=self._cs_add_board_var, width=12, font=(FONT_FAMILY, 8), fg=UI_TEXT, bg=UI_CARD, relief="flat", highlightthickness=1, highlightbackground=UI_BORDER)
-        e_add.pack(side="left", padx=(3, 3), ipady=1)
+        bar.grid(row=3, column=0, sticky="ew", pady=(4, 2))
+        tk.Label(bar, text="手动加板块监控:", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#122024").pack(side="left")
+        e_add = tk.Entry(bar, textvariable=self._cs_add_board_var, width=14, font=(FONT_FAMILY, 8), fg=UI_TEXT, bg=UI_CARD, relief="flat", highlightthickness=1, highlightbackground=UI_BORDER)
+        e_add.pack(side="left", padx=(4, 4), ipady=1)
         e_add.bind("<Return>", self._add_cs_board)
         self._button(bar, "添加", self._add_cs_board, kind="secondary", small=True, height=24).pack(side="left")
-        self._button(bar, "移除选中板块", self._remove_cs_board, kind="ghost", small=True, height=24).pack(side="left", padx=(5, 0))
+        self._button(bar, "移除选中板块", self._remove_cs_board, kind="ghost", small=True, height=24).pack(side="left", padx=(6, 0))
         self._button(bar, "重置为自选映射", self._reset_cs_boards, kind="ghost", small=True, height=24).pack(side="right")
+        tk.Label(bar, text="（宽基ETF无单一行业，未自动归类的列在下方）", font=(FONT_FAMILY, 8), fg=UI_MUTED, bg="#122024").pack(side="left", padx=(8, 0))
 
         self._cs_unmapped_var = tk.StringVar(value="")
-        tk.Label(body, textvariable=self._cs_unmapped_var, font=(FONT_FAMILY, 7), fg=UI_MUTED, bg="#122024", anchor="w", padx=10).pack(fill="x", pady=(0, 4))
+        tk.Label(body, textvariable=self._cs_unmapped_var, font=(FONT_FAMILY, 8), fg=UI_MUTED, bg="#122024", anchor="w", padx=10).pack(fill="x", pady=(0, 4))
 
         self._render_cs_switches()
         self._refresh_cs_visibility()
+
+    def _draw_cs_gauge(self) -> None:
+        c = getattr(self, "_cs_gauge", None)
+        if c is None or not c.winfo_exists():
+            return
+        c.delete("all")
+        w = max(200, int(c.winfo_width() or 300))
+        h = 34
+        pad = 4
+        usable = w - 2 * pad
+        sp = self._cs_prefs()
+        b1 = max(5.0, min(35.0, float(sp["low_threshold"])))
+        # 分区边界：冰点(0~b1) / 偏冷(b1~40) / 中性(40~65) / 偏热(65~80) / 过热(80~100)
+        zones = [
+            (0.0, b1, "#164E63", "冰点", "#67E8F9"),
+            (b1, 40.0, "#1E3A5F", "偏冷", "#7CC4FF"),
+            (40.0, 65.0, "#263242", "中性", "#9FB0C7"),
+            (65.0, 80.0, "#4D341B", "偏热", "#F5B544"),
+            (80.0, 100.0, "#5B232E", "过热", "#FF7585"),
+        ]
+        bar_top, bar_h = 12, 11
+        for lo, hi, bg_col, label, fg_col in zones:
+            if hi <= lo:
+                continue
+            x0 = pad + usable * (lo / 100.0)
+            x1 = pad + usable * (hi / 100.0)
+            c.create_rectangle(x0, bar_top, x1, bar_top + bar_h, fill=bg_col, outline="#0D171A", width=1)
+            if x1 - x0 >= 24:
+                c.create_text((x0 + x1) / 2, bar_top + bar_h / 2, text=label, fill=fg_col, font=(FONT_FAMILY, 7, "bold"))
+        # 0 与 100 刻度字
+        c.create_text(pad, 4, text="0", fill="#6F8098", font=(MONO_FAMILY, 7), anchor="w")
+        c.create_text(w - pad, 4, text="100", fill="#6F8098", font=(MONO_FAMILY, 7), anchor="e")
+        if self._cs_score_value is not None:
+            sc = max(0.0, min(100.0, float(self._cs_score_value)))
+            x = pad + usable * (sc / 100.0)
+            c.create_line(x, bar_top - 3, x, bar_top + bar_h + 3, fill="#FFFFFF", width=2)
+            c.create_polygon(x - 5, 0, x + 5, 0, x, 8, fill="#FFFFFF", outline="")
 
     def _refresh_cs_visibility(self) -> None:
         root = getattr(self, "_alerts_root_frame", None)
@@ -17278,6 +17352,8 @@ setInterval(function(){if(!document.hidden)load();},5000);
         self._cs_breadth_var.set(f"上涨 {s['up']} / 下跌 {s['down']} 家 · 涨停 {s['limit_up']} / 跌停 {s['limit_down']}")
         self._cs_idx_var.set(f"四大指数均幅 {s['avg_pct']:+.2f}% · 上证RSI14 {s.get('rsi14', 50):.1f}")
 
+        self._cs_score_value = float(s["score"])
+        self._draw_cs_gauge()
         tree = self.cs_tree
         for iid in tree.get_children():
             tree.delete(iid)
@@ -17288,7 +17364,7 @@ setInterval(function(){if(!document.hidden)load();},5000);
             tag = "crowd_hot" if "过度拥挤" in r["level"] else ("crowd_warm" if r["level"] == "偏拥挤" else "crowd_calm")
             tree.insert("", "end", iid=iid, values=(
                 r["name"], r["watch"], f"{r['crowd']:.1f}", r["level"],
-                format_percent(r["change_pct"]), f"{r['turnover_rate']:.2f}%", f"{r['change_d20']:+.1f}%", _fmt_inflow(r["main_inflow"]),
+                format_percent(r["change_pct"]), f"{r['turnover_rate']:.2f}%", f"{r['volume_ratio']:.2f}", f"{r['change_d20']:+.1f}%", _fmt_inflow(r["main_inflow"]),
             ), tags=(tag,))
         self._cs_iid_code = iid_code
 
