@@ -1830,51 +1830,73 @@ def compose_cut_advice(r1, r2):
     return ("", "未触发减仓信号（C1/C2 未满足）")
 
 
-def _em_his_json(endpoint: str, params: dict, timeout: float = 8.0) -> dict:
+def _tx_sym_for_secid(secid: str) -> str:
+    mkt, code = secid.split(".", 1)
+    return ("sh" if mkt == "1" else "sz") + code
+
+
+def _tx_daily_kline_rows(secid: str, limit: int = 700, timeout: float = 8.0) -> list[tuple[str, float, float | None]]:
+    """拉日K返回 [(date, close, amount_yuan|None)]。
+
+    主源：腾讯 newfqkline（index 2 收盘，index 8 成交额万元，实测与东财完全一致；trust_env=False 绕开 Clash 海外代理节点，避免国内接口被海外节点 IP 风控）。
+    备用源：新浪日K（无历史成交额时 amount 为 None，S1 均线计算不受影响）。
+    """
     import requests
-    r = requests.get(
-        f"https://push2his.eastmoney.com/api/qt/stock/{endpoint}",
-        params=params,
-        headers={"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com/"},
-        timeout=timeout,
-    )
-    j = r.json() or {}
-    if j.get("rc") != 0:
-        raise RuntimeError(f"数据接口返回错误 rc={j.get('rc')}")
-    return j.get("data") or {}
-
-
-def _em_daily_bars(secid: str, limit: int, fields2: str, timeout: float = 8.0) -> list[list]:
-    data = _em_his_json("kline/get", {
-        "secid": secid, "klt": 101, "fqt": 0, "lmt": int(limit), "end": "20500101",
-        "fields1": "f1,f2,f3,f4,f5,f6", "fields2": fields2,
-    }, timeout=timeout)
+    symbol = _tx_sym_for_secid(secid)
+    url = "https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get"
+    params = {"param": f"{symbol},day,,,{int(limit)},"}
+    headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"}
+    last_err = None
+    for trust_env in (False, True):
+        try:
+            sess = requests.Session()
+            sess.trust_env = trust_env
+            r = sess.get(url, params=params, headers=headers, timeout=min(float(timeout), 8.0))
+            j = r.json() or {}
+            d = (j.get("data") or {}).get(symbol) or {}
+            raw = d.get("day") or d.get("qfqday") or []
+            out = []
+            for p in raw:
+                try:
+                    amt = None
+                    if len(p) > 8 and str(p[8]) not in ("", "-", "None"):
+                        amt = float(p[8]) * 1e4
+                    out.append((str(p[0]), float(p[2]), amt))
+                except (ValueError, IndexError):
+                    continue
+            if out:
+                return out
+        except Exception as exc:
+            last_err = exc
+            continue
+    # 新浪日K兜底
+    import stock_client
+    sina = stock_client._fetch_sina_daily(secid, int(limit), min(float(timeout), 8.0)) or []
     out = []
-    for line in data.get("klines") or []:
-        parts = str(line).split(",")
-        out.append(parts)
-    return out
+    for r in sina:
+        try:
+            out.append((str(r[0]), float(r[2]), None))
+        except (IndexError, ValueError):
+            continue
+    if out:
+        return out
+    raise RuntimeError(f"腾讯/新浪日K均未返回数据：{last_err}")
 
 
 def calc_s1_kc50_ma610(timeout: float = 8.0) -> dict:
     import stock_client
-    parts_list = _em_daily_bars("1.000688", 680, "f51,f53", timeout=timeout)
-    rows = []
-    for p in parts_list:
-        try:
-            rows.append([str(p[0]), float(p[1])])
-        except (ValueError, IndexError):
-            continue
+    raw_rows = _tx_daily_kline_rows("1.000688", 700, timeout)
+    clean_rows = [[d, c] for d, c, _a in raw_rows if c and c > 0]
     today_str = datetime.now().strftime("%Y-%m-%d")
     try:
         q = stock_client._fetch_tencent_quotes(["1.000688"], 5).get("1.000688")
-        if q and q.price and rows and rows[-1][0] == today_str:
-            rows[-1][1] = float(q.price)
+        if q and q.price and clean_rows and clean_rows[-1][0] == today_str:
+            clean_rows[-1][1] = float(q.price)
     except Exception:
         pass
-    closes = [r[1] for r in rows if r[1] > 0]
+    closes = [r[1] for r in clean_rows]
     if len(closes) < 612:
-        return {"known": False, "ok": None, "c1": None, "text": "S1 科创50连3日收MA610上：数据不足（K线<612根）"}
+        return {"known": False, "ok": None, "c1": None, "text": f"S1 科创50连3日收MA610上：日K数量不足（{len(closes)}根，需≥612根）"}
     flags = []
     close_flags = []
     for idx in (len(closes) - 3, len(closes) - 2, len(closes) - 1):
@@ -1882,10 +1904,9 @@ def calc_s1_kc50_ma610(timeout: float = 8.0) -> dict:
         above = closes[idx] > ma
         below = closes[idx] < ma
         flags.append(above)
-        close_flags.append((rows[idx][0][5:], closes[idx], ma, above, below))
+        close_flags.append((clean_rows[idx][0][5:], closes[idx], ma, above, below))
     ok = all(flags)
-    c1_flags = [x[4] for x in close_flags[-2:]]
-    c1 = all(c1_flags)
+    c1 = all(x[4] for x in close_flags[-2:])
     day_str = " ".join(f"{d}{'✓' if ab else '✗'}" for d, _c, _m, ab, _b in close_flags)
     ma_last = close_flags[-1][2]
     txt = f"S1 科创50连3日收MA610上：{'✓ 满足' if ok else '✗ 不满足'}（{day_str}，MA610≈{ma_last:.1f}）"
@@ -1893,42 +1914,47 @@ def calc_s1_kc50_ma610(timeout: float = 8.0) -> dict:
 
 
 def calc_s2_semi_flow(timeout: float = 8.0) -> dict:
-    data = _em_his_json("fflow/daykline/get", {
-        "secid": "90.BK1326", "lmt": 6, "klt": 101, "fields1": "f1,f2,f3,f7", "fields2": "f51,f52",
-    }, timeout=timeout)
-    flow = []
-    for line in data.get("klines") or []:
-        p = str(line).split(",")
+    import requests
+    url = "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
+    params = {"secid": "90.BK1326", "lmt": 6, "klt": 101, "fields1": "f1,f2,f3,f7", "fields2": "f51,f52"}
+    headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com/"}
+    import time as _time
+    for attempt, trust_env in enumerate((False, False, True)):
         try:
-            flow.append((str(p[0]), float(p[1])))
-        except (ValueError, IndexError):
-            continue
-    if len(flow) < 2:
-        return {"known": False, "ok": None, "c2": None, "text": "S2 半导体设备主力连2日净流入：资金流数据暂缺"}
-    last2 = flow[-2:]
-    ok = last2[0][1] > 0 and last2[1][1] > 0
-    c2 = last2[0][1] < 0 and last2[1][1] < 0
-    detail = " / ".join(f"{d[5:]} {v/1e8:+.2f}亿" for d, v in last2)
-    txt = f"S2 半导体设备主力连2日净流入：{'✓ 满足' if ok else '✗ 不满足'}（{detail}）"
-    return {"known": True, "ok": ok, "c2": c2, "text": txt, "flow_last2": last2}
+            sess = requests.Session()
+            sess.trust_env = trust_env
+            r = sess.get(url, params=params, headers=headers, timeout=min(float(timeout), 6.0))
+            j = r.json() or {}
+            data = j.get("data") or {}
+            flow = []
+            for line in data.get("klines") or []:
+                p = str(line).split(",")
+                try:
+                    flow.append((str(p[0]), float(p[1])))
+                except (ValueError, IndexError):
+                    continue
+            if len(flow) >= 2:
+                last2 = flow[-2:]
+                ok = last2[0][1] > 0 and last2[1][1] > 0
+                c2 = last2[0][1] < 0 and last2[1][1] < 0
+                detail = " / ".join(f"{d[5:]} {v/1e8:+.2f}亿" for d, v in last2)
+                txt = f"S2 半导体设备主力连2日净流入：{'✓ 满足' if ok else '✗ 不满足'}（{detail}）"
+                return {"known": True, "ok": ok, "c2": c2, "text": txt, "flow_last2": last2}
+        except Exception:
+            pass
+        _time.sleep(0.35)
+    return {"known": False, "ok": None, "c2": None, "text": "S2 半导体设备主力连2日净流入：资金流接口暂未响应，稍后自动补刷"}
 
 
 def calc_s3_alla_turnover(min_amt_yuan: float, timeout: float = 8.0) -> dict:
     import stock_client
-    sh_parts = _em_daily_bars("1.000001", 12, "f51,f53,f57", timeout=timeout)
-    sz_parts = _em_daily_bars("0.399001", 12, "f51,f53,f57", timeout=timeout)
+    sh_rows = _tx_daily_kline_rows("1.000001", 15, timeout)
+    sz_rows = _tx_daily_kline_rows("0.399001", 15, timeout)
     sh_map = {}
-    for p in sh_parts:
-        try:
-            sh_map[str(p[0])] = [float(p[1]), float(p[2])]
-        except (ValueError, IndexError):
-            continue
-    sz_map = {}
-    for p in sz_parts:
-        try:
-            sz_map[str(p[0])] = float(p[2])
-        except (ValueError, IndexError):
-            continue
+    for d, c, a in sh_rows:
+        if a is not None and a > 0:
+            sh_map[d] = [float(c), float(a)]
+    sz_map = {d: float(a) for d, _c, a in sz_rows if a is not None and a > 0}
     today_str = datetime.now().strftime("%Y-%m-%d")
     try:
         q = stock_client._fetch_tencent_quotes(["1.000001"], 5).get("1.000001")
@@ -1938,7 +1964,7 @@ def calc_s3_alla_turnover(min_amt_yuan: float, timeout: float = 8.0) -> dict:
         pass
     dates = sorted(d for d in sh_map if d in sz_map)
     if len(dates) < 3:
-        return {"known": False, "ok": None, "text": "S3 全A≥阈值上涨放量连2日：成交额数据暂缺"}
+        return {"known": False, "ok": None, "text": "S3 全A成交额上涨放量连2日：成交额数据暂缺（稍后自动补刷）"}
     used = dates[-3:]
     day_checks = []
     for i in (1, 2):
@@ -1958,24 +1984,30 @@ def calc_s3_alla_turnover(min_amt_yuan: float, timeout: float = 8.0) -> dict:
 
 def evaluate_strategy_signals(turnover_min_yuan: float = 1.4e12, timeout: float = 8.0) -> dict:
     from concurrent.futures import ThreadPoolExecutor
-    s1 = {"known": False, "ok": None, "c1": None, "text": "S1 数据拉取失败"}
-    s2 = {"known": False, "ok": None, "c2": None, "text": "S2 数据拉取失败"}
-    s3 = {"known": False, "ok": None, "text": "S3 数据拉取失败"}
+    s1 = {"known": False, "ok": None, "c1": None, "text": "S1 科创50 MA610：暂未返回，稍后补刷"}
+    s2 = {"known": False, "ok": None, "c2": None, "text": "S2 半导体设备资金流：暂未返回，稍后补刷"}
+    s3 = {"known": False, "ok": None, "text": "S3 全A成交额：暂未返回，稍后补刷"}
     with ThreadPoolExecutor(max_workers=3) as ex:
         f1 = ex.submit(calc_s1_kc50_ma610, timeout)
         f2 = ex.submit(calc_s2_semi_flow, timeout)
         f3 = ex.submit(calc_s3_alla_turnover, turnover_min_yuan, timeout)
         for key, fut in (("s1", f1), ("s2", f2), ("s3", f3)):
             try:
-                val = fut.result(timeout=timeout + 4)
+                val = fut.result(timeout=timeout + 8)
                 if key == "s1":
                     s1 = val
                 elif key == "s2":
                     s2 = val
                 else:
                     s3 = val
-            except Exception:
-                pass
+            except Exception as exc:
+                reason = f"{type(exc).__name__}"
+                if key == "s1":
+                    s1 = {"known": False, "ok": None, "c1": None, "text": f"S1 科创50连3日收MA610上：获取异常 {reason}（15秒后自动重试）"}
+                elif key == "s2":
+                    s2 = {"known": False, "ok": None, "c2": None, "text": f"S2 半导体设备主力连2日净流入：获取异常 {reason}（15秒后自动重试）"}
+                else:
+                    s3 = {"known": False, "ok": None, "text": f"S3 全A≥阈值上涨放量连2日：获取异常 {reason}（15秒后自动重试）"}
     add_key, add_text, add_targets = compose_strategy_advice(s1.get("ok"), s2.get("ok"), s3.get("ok"))
     cut_key, cut_text = compose_cut_advice(s1.get("c1"), s2.get("c2"))
     unknown_cnt = sum(1 for x in (s1, s2, s3) if not x.get("known"))
@@ -16137,7 +16169,8 @@ setInterval(function(){if(!document.hidden)load();},5000);
                 self._strat_status_var.set(f"{datetime.now().strftime('%H:%M:%S')} · 策略预警已手动关闭")
             return
         now = time.monotonic()
-        if not force and now - getattr(self, "_strat_alert_last_mono", 0.0) < 55:
+        interval = 15 if getattr(self, "_strat_alert_fast_retry", False) else 55
+        if not force and now - getattr(self, "_strat_alert_last_mono", 0.0) < interval:
             return
         self._strat_alert_last_mono = now
         self._strat_alert_running = True
@@ -16201,7 +16234,12 @@ setInterval(function(){if(!document.hidden)load();},5000);
         self._strat_cut_lbl.configure(fg="#14C88A" if (res.get("cut_key") and cur_sp.get("cut_on")) else "#C7D3E3")
 
         now_str = datetime.now().strftime("%H:%M:%S")
-        self._strat_status_var.set(f"已更新 {now_str} · 每约60秒自动检测 · 开关长期有效")
+        unk = int(res.get("unknown_cnt") or 0)
+        self._strat_alert_fast_retry = bool(unk > 0)
+        if unk:
+            self._strat_status_var.set(f"已更新 {now_str} · 有 {unk} 项数据源暂未响应（黄色项），15秒后自动补刷")
+        else:
+            self._strat_status_var.set(f"已更新 {now_str} · 全部数据源正常 · 每约60秒自动检测")
         self._render_strategy_alert_controls()
 
         today_str = datetime.now().strftime("%Y-%m-%d")
