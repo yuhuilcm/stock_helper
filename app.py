@@ -11888,6 +11888,7 @@ setInterval(function(){if(!document.hidden)load();},5000);
         try:
             return {
                 "ok": True, "time": datetime.now().strftime("%H:%M:%S"),
+                "build_marker": "sec_collapse_v1",
                 "running": bool(getattr(self, "_strat_alert_running", False)),
                 "prefs": self._strategy_alert_prefs(),
                 "data": getattr(self, "_strat_alert_last_data", None),
@@ -14798,10 +14799,19 @@ setInterval(function(){if(!document.hidden)load();},5000);
             self.etf_screen_status_var.set(f"精选完成：扫描 {total_scanned} 只候选ETF，入选 {len(self._etf_screen_rows)} 只 · {now_txt}")
             self.etf_screen_count_var.set(f"{label} · 共 {len(self._etf_screen_rows)} 只入选（单击看右侧K线 · 双击加自选）")
             if self.etf_screen_tree.get_children():
-                first = self.etf_screen_tree.get_children()[0]
-                self.etf_screen_tree.selection_set(first)
-                self.etf_screen_tree.focus(first)
-                self._on_etf_screen_select()
+                try:
+                    etf_tab_active = (
+                        self.notebook.index("current") == self.notebook.index(self.stock_tab)
+                        and self.stock_subnotebook.index("current") == 2
+                        and getattr(self, "pro_screener_mode", "stock") == "etf"
+                    )
+                except (tk.TclError, IndexError):
+                    etf_tab_active = False
+                if etf_tab_active:
+                    first = self.etf_screen_tree.get_children()[0]
+                    self.etf_screen_tree.selection_set(first)
+                    self.etf_screen_tree.focus(first)
+                    self._on_etf_screen_select()
 
     def _fill_etf_screen_tree(self) -> None:
         for iid in self.etf_screen_tree.get_children():
@@ -15838,34 +15848,51 @@ setInterval(function(){if(!document.hidden)load();},5000);
 
     def _build_alerts_tab(self, parent: tk.Frame) -> None:
         self._init_strategy_alert_ui_state()
-        scard = tk.Frame(parent, bg=UI_SUBTLE, highlightthickness=1, highlightbackground="#2A3D5C", bd=0)
-        scard.pack(fill="x", padx=10, pady=(8, 4))
+        prefs = self._load_ui_prefs() if hasattr(self, "_load_ui_prefs") else {}
+        self._strat_sec1_open = bool(prefs.get("alerts_sec1_open", True))
+        self._strat_sec2_open = bool(prefs.get("alerts_sec2_open", True))
+        self._alerts_root_frame = parent
 
-        sr1 = tk.Frame(scard, bg=UI_SUBTLE, padx=10)
-        sr1.pack(fill="x", pady=(6, 2))
-        tk.Label(sr1, text="策略加减仓预警（S1/S2/S3 组合）", font=(FONT_FAMILY, 9, "bold"), fg=UI_TEXT, bg=UI_SUBTLE).pack(side="left")
-        self._button(sr1, "立即检测", lambda: self._strategy_alert_tick(force=True), kind="secondary", small=True, height=25).pack(side="right")
-        self._strat_edit_btn = self._button(sr1, "修改参数 ▾", self._toggle_strategy_edit_panel, kind="secondary", small=True, height=25)
-        self._strat_edit_btn.pack(side="right", padx=(0, 6))
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(0, weight=3 if self._strat_sec1_open else 0, minsize=36)
+        parent.rowconfigure(1, weight=2 if self._strat_sec2_open else 0, minsize=36)
+
+        # ================= 区块一：策略加减仓预警（占比较大，可独立折叠） =================
+        sec1 = tk.Frame(parent, bg=UI_BG)
+        sec1.grid(row=0, column=0, sticky="nsew", padx=0, pady=0)
+        self._strat_sec1_outer = sec1
+
+        head1 = tk.Frame(sec1, bg="#162236", highlightthickness=1, highlightbackground="#2A3D5C", padx=10)
+        head1.pack(fill="x", padx=10, pady=(8, 2))
+        self._strat_sec1_fold_lbl = tk.Label(head1, text="", font=(FONT_FAMILY, 9, "bold"), fg="#7CC4FF", bg="#162236", cursor="hand2")
+        self._strat_sec1_fold_lbl.pack(side="left", pady=5)
+        self._strat_sec1_fold_lbl.bind("<Button-1>", lambda _e: self._toggle_alerts_sec1_fold())
+
+        self._button(head1, "立即检测", lambda: self._strategy_alert_tick(force=True), kind="secondary", small=True, height=25).pack(side="right", padx=(4, 0), pady=3)
+        self._strat_edit_btn = self._button(head1, "修改参数 ▾", self._toggle_strategy_edit_panel, kind="secondary", small=True, height=25)
+        self._strat_edit_btn.pack(side="right", padx=(0, 4), pady=3)
         tk.Checkbutton(
-            sr1, text="静音不响铃", variable=self._strat_muted_var, command=self._on_strategy_muted_changed,
-            font=(FONT_FAMILY, 8), fg="#C7D3E3", bg=UI_SUBTLE, selectcolor=UI_CARD,
-            activebackground=UI_SUBTLE, activeforeground=UI_TEXT, bd=0, highlightthickness=0,
-        ).pack(side="right", padx=(8, 4))
+            head1, text="静音不响铃", variable=self._strat_muted_var, command=self._on_strategy_muted_changed,
+            font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#162236", selectcolor=UI_CARD,
+            activebackground="#162236", activeforeground=UI_TEXT, bd=0, highlightthickness=0,
+        ).pack(side="right", padx=(6, 6))
 
-        sr2 = tk.Frame(scard, bg=UI_SUBTLE, padx=10)
-        sr2.pack(fill="x", pady=(1, 2))
-        self._strat_add_btn = tk.Button(sr2, text="", command=lambda: self._toggle_strategy_alert("add"), relief="flat", bd=0, cursor="hand2", font=(FONT_FAMILY, 8, "bold"), padx=10, pady=3)
-        self._strat_add_btn.pack(side="left", padx=(0, 6))
-        self._strat_cut_btn = tk.Button(sr2, text="", command=lambda: self._toggle_strategy_alert("cut"), relief="flat", bd=0, cursor="hand2", font=(FONT_FAMILY, 8, "bold"), padx=10, pady=3)
+        sec1_body = tk.Frame(sec1, bg=UI_SUBTLE, highlightthickness=1, highlightbackground="#2A3D5C")
+        self._strat_sec1_body = sec1_body
+
+        sr2 = tk.Frame(sec1_body, bg=UI_SUBTLE, padx=10)
+        sr2.pack(fill="x", pady=(6, 3))
+        self._strat_add_btn = tk.Button(sr2, text="", command=lambda: self._toggle_strategy_alert("add"), relief="flat", bd=0, cursor="hand2", font=(FONT_FAMILY, 9, "bold"), padx=12, pady=4)
+        self._strat_add_btn.pack(side="left", padx=(0, 8))
+        self._strat_cut_btn = tk.Button(sr2, text="", command=lambda: self._toggle_strategy_alert("cut"), relief="flat", bd=0, cursor="hand2", font=(FONT_FAMILY, 9, "bold"), padx=12, pady=4)
         self._strat_cut_btn.pack(side="left")
         self._strat_status_var = tk.StringVar(value="策略预警准备就绪（默认开启 · 参数可改）")
         tk.Label(sr2, textvariable=self._strat_status_var, font=(FONT_FAMILY, 8), fg=UI_MUTED, bg=UI_SUBTLE).pack(side="right")
 
-        # 可展开参数编辑区（默认收起，不挤占日常显示空间）
-        self._strat_edit_frame = tk.Frame(scard, bg="#0F1724", padx=10, pady=5, highlightthickness=1, highlightbackground=UI_BORDER)
+        # 参数编辑面板（默认收起）
+        self._strat_edit_frame = tk.Frame(sec1_body, bg="#0F1724", padx=10, pady=6, highlightthickness=1, highlightbackground=UI_BORDER)
         e1 = tk.Frame(self._strat_edit_frame, bg="#0F1724")
-        e1.pack(fill="x", pady=(1, 3))
+        e1.pack(fill="x", pady=(1, 4))
         tk.Label(e1, text="S1 科创50 MA", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#0F1724").pack(side="left")
         self._entry_with_return(e1, self._strat_s1_period_var, 5, MONO_FAMILY).pack(side="left", padx=(2, 4))
         ttk.Combobox(e1, textvariable=self._strat_s1_days_var, values=tuple(str(i) for i in range(1, 11)), state="readonly", width=3, font=(FONT_FAMILY, 8)).pack(side="left")
@@ -15893,29 +15920,62 @@ setInterval(function(){if(!document.hidden)load();},5000);
         self._strat_s1_var = tk.StringVar(value="S1 科创50均线：计算中…")
         self._strat_s2_var = tk.StringVar(value="S2 板块资金流：计算中…")
         self._strat_s3_var = tk.StringVar(value="S3 全A成交额：计算中…")
-        self._strat_s1_lbl = tk.Label(scard, textvariable=self._strat_s1_var, font=(FONT_FAMILY, 8), fg="#C7D3E3", bg=UI_SUBTLE, anchor="w", padx=10)
-        self._strat_s2_lbl = tk.Label(scard, textvariable=self._strat_s2_var, font=(FONT_FAMILY, 8), fg="#C7D3E3", bg=UI_SUBTLE, anchor="w", padx=10)
-        self._strat_s3_lbl = tk.Label(scard, textvariable=self._strat_s3_var, font=(FONT_FAMILY, 8), fg="#C7D3E3", bg=UI_SUBTLE, anchor="w", padx=10)
-        for lbl in (self._strat_s1_lbl, self._strat_s2_lbl, self._strat_s3_lbl):
-            lbl.pack(fill="x", pady=(0, 1))
+        self._strat_s1_lbl = tk.Label(sec1_body, textvariable=self._strat_s1_var, font=(FONT_FAMILY, 9, "bold"), fg="#C7D3E3", bg=UI_SUBTLE, anchor="w", padx=10)
+        self._strat_s2_lbl = tk.Label(sec1_body, textvariable=self._strat_s2_var, font=(FONT_FAMILY, 9, "bold"), fg="#C7D3E3", bg=UI_SUBTLE, anchor="w", padx=10)
+        self._strat_s3_lbl = tk.Label(sec1_body, textvariable=self._strat_s3_var, font=(FONT_FAMILY, 9, "bold"), fg="#C7D3E3", bg=UI_SUBTLE, anchor="w", padx=10)
 
         self._strat_add_advice_var = tk.StringVar(value="加仓建议：正在拉取条件数据…")
-        self._strat_add_lbl = tk.Label(scard, textvariable=self._strat_add_advice_var, font=(FONT_FAMILY, 9, "bold"), fg="#7CC4FF", bg=UI_SUBTLE, anchor="w", padx=10)
-        self._strat_add_lbl.pack(fill="x", pady=(3, 2))
+        self._strat_add_lbl = tk.Label(sec1_body, textvariable=self._strat_add_advice_var, font=(FONT_FAMILY, 11, "bold"), fg="#7CC4FF", bg=UI_SUBTLE, anchor="w", padx=10)
         self._strat_cut_advice_var = tk.StringVar(value="减仓提示：正在拉取条件数据…")
-        self._strat_cut_lbl = tk.Label(scard, textvariable=self._strat_cut_advice_var, font=(FONT_FAMILY, 8, "bold"), fg="#C7D3E3", bg=UI_SUBTLE, anchor="w", padx=10)
-        self._strat_cut_lbl.pack(fill="x", pady=(0, 6))
+        self._strat_cut_lbl = tk.Label(sec1_body, textvariable=self._strat_cut_advice_var, font=(FONT_FAMILY, 10, "bold"), fg="#C7D3E3", bg=UI_SUBTLE, anchor="w", padx=10)
+
+        # 规则与参数对照区（随区块一拉伸，充分利用加大后的占比）
+        info_wrap = tk.Frame(sec1_body, bg="#0D131D", padx=8, pady=4, highlightthickness=1, highlightbackground=UI_BORDER)
+        self._strat_info_wrap = info_wrap
+        self._strat_info_text = tk.Text(
+            info_wrap, wrap="word", font=(FONT_FAMILY, 8), fg="#AFC0D6", bg="#0D131D",
+            relief="flat", bd=0, highlightthickness=0, cursor="arrow", height=6, padx=6, pady=4,
+        )
+        sb_info = ttk.Scrollbar(info_wrap, orient="vertical", command=self._strat_info_text.yview)
+        self._strat_info_text.configure(yscrollcommand=sb_info.set)
+        self._strat_info_text.pack(side="left", fill="both", expand=True)
+        sb_info.pack(side="right", fill="y")
+        self._strat_info_text.bind("<Key>", lambda _e: "break")
+
+        # 依次 pack 区块一主体内容
+        self._strat_s1_lbl.pack(fill="x", pady=(2, 2))
+        self._strat_s2_lbl.pack(fill="x", pady=(0, 2))
+        self._strat_s3_lbl.pack(fill="x", pady=(0, 3))
+        self._strat_add_lbl.pack(fill="x", pady=(3, 3))
+        self._strat_cut_lbl.pack(fill="x", pady=(0, 5))
+        info_wrap.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+
         self._render_strategy_alert_controls()
+        self._refresh_strat_sec1_visibility()
+        self._refresh_strategy_info_box()
         self.after(2000, lambda: self._strategy_alert_tick(force=False))
 
-        form = tk.Frame(parent, bg=UI_SUBTLE, highlightthickness=1, highlightbackground=UI_BORDER, bd=0)
-        form.pack(fill="x", padx=10, pady=(8, 5))
+        # ================= 区块二：添加预警与监控规则（占比较小，可独立折叠） =================
+        sec2 = tk.Frame(parent, bg=UI_BG)
+        sec2.grid(row=1, column=0, sticky="nsew", padx=0, pady=0)
+        self._strat_sec2_outer = sec2
 
+        head2 = tk.Frame(sec2, bg="#162236", highlightthickness=1, highlightbackground=UI_BORDER, padx=10)
+        head2.pack(fill="x", padx=10, pady=(4, 2))
+        self._strat_sec2_fold_lbl = tk.Label(head2, text="", font=(FONT_FAMILY, 9, "bold"), fg="#B7C5D8", bg="#162236", cursor="hand2")
+        self._strat_sec2_fold_lbl.pack(side="left", pady=5)
+        self._strat_sec2_fold_lbl.bind("<Button-1>", lambda _e: self._toggle_alerts_sec2_fold())
+
+        sec2_body = tk.Frame(sec2, bg=UI_BG)
+        self._strat_sec2_body = sec2_body
+
+        form = tk.Frame(sec2_body, bg=UI_SUBTLE, highlightthickness=1, highlightbackground=UI_BORDER, bd=0)
+        form.pack(fill="x", padx=10, pady=(2, 3))
         r1 = tk.Frame(form, bg=UI_SUBTLE, padx=10)
-        r1.pack(fill="x", pady=(9, 5))
+        r1.pack(fill="x", pady=(6, 3))
         tk.Label(r1, text="代码", font=(FONT_FAMILY, 9, "bold"), fg=UI_TEXT, bg=UI_SUBTLE).pack(side="left")
         code_entry = tk.Entry(r1, textvariable=self.alert_code_var, width=9, font=(MONO_FAMILY, 10), fg=UI_TEXT, bg=UI_CARD, insertbackground=UI_PRIMARY, relief="flat", highlightthickness=1, highlightbackground=UI_BORDER, highlightcolor=UI_PRIMARY)
-        code_entry.pack(side="left", padx=(6, 8), ipady=4)
+        code_entry.pack(side="left", padx=(6, 8), ipady=3)
         code_entry.bind("<Return>", lambda _e: self.add_alert_rule())
 
         self.alert_combo_box = ttk.Combobox(r1, textvariable=self.alert_combo_var, values=[], state="readonly", width=16, font=(FONT_FAMILY, 9), postcommand=self._update_alert_form_watchlist_choices)
@@ -15927,13 +15987,13 @@ setInterval(function(){if(!document.hidden)load();},5000);
         cond_box.bind("<<ComboboxSelected>>", self._on_alert_cond_changed)
 
         val_entry = tk.Entry(r1, textvariable=self.alert_val_var, width=10, font=(MONO_FAMILY, 10), fg=UI_TEXT, bg=UI_CARD, insertbackground=UI_PRIMARY, relief="flat", highlightthickness=1, highlightbackground=UI_BORDER, highlightcolor=UI_PRIMARY)
-        val_entry.pack(side="left", padx=(6, 4), ipady=4)
+        val_entry.pack(side="left", padx=(6, 4), ipady=3)
         val_entry.bind("<Return>", lambda _e: self.add_alert_rule())
-        self._button(r1, "填现价", lambda: self._fill_alert_current_price(keep_existing=False, force_fill=True), kind="ghost", small=True, height=27).pack(side="left")
-        self._button(r1, "添加预警", self.add_alert_rule, kind="primary", small=True, icon="star", height=28).pack(side="right")
+        self._button(r1, "填现价", lambda: self._fill_alert_current_price(keep_existing=False, force_fill=True), kind="ghost", small=True, height=26).pack(side="left")
+        self._button(r1, "添加预警", self.add_alert_rule, kind="primary", small=True, icon="star", height=27).pack(side="right")
 
         r2 = tk.Frame(form, bg=UI_SUBTLE, padx=10)
-        r2.pack(fill="x", pady=(0, 8))
+        r2.pack(fill="x", pady=(0, 5))
         tk.Checkbutton(
             r2, text="触发声音提醒", variable=self.alert_sound_var,
             font=(FONT_FAMILY, 8), fg="#C7D3E3", bg=UI_SUBTLE, selectcolor=UI_CARD,
@@ -15942,17 +16002,17 @@ setInterval(function(){if(!document.hidden)load();},5000);
         tk.Label(r2, text="单次提醒制：触发后自动暂停，可点“启用/暂停”重新布防", font=(FONT_FAMILY, 8), fg=UI_MUTED, bg=UI_SUBTLE).pack(side="left", padx=(12, 0))
         tk.Label(r2, text="均线条件：数值栏填周期(如21) 或 短,长(如5,21)", font=(FONT_FAMILY, 8), fg="#7CC4FF", bg=UI_SUBTLE).pack(side="right")
 
-        tk.Label(parent, textvariable=self.alert_status_var, font=(FONT_FAMILY, 8), fg="#7CC4FF", bg=UI_BG, anchor="w", justify="left").pack(fill="x", padx=12, pady=(0, 4))
+        tk.Label(sec2_body, textvariable=self.alert_status_var, font=(FONT_FAMILY, 8), fg="#7CC4FF", bg=UI_BG, anchor="w", justify="left").pack(fill="x", padx=12, pady=(0, 3))
 
-        rules_card = tk.Frame(parent, bg=UI_BG)
-        rules_card.pack(fill="both", expand=True, padx=10, pady=(0, 5))
+        rules_card = tk.Frame(sec2_body, bg=UI_BG)
+        rules_card.pack(fill="both", expand=True, padx=10, pady=(0, 3))
         bar = tk.Frame(rules_card, bg=UI_BG)
-        bar.pack(fill="x", pady=(2, 5))
-        tk.Label(bar, text="预警监控规则（双击或选中后点按钮 暂停/重新启用）", font=(FONT_FAMILY, 9, "bold"), fg=UI_TEXT, bg=UI_BG).pack(side="left")
-        self._button(bar, "清空已触发", self._clear_triggered_alerts, kind="ghost", small=True, height=26).pack(side="right")
-        self._button(bar, "删除选中", self._delete_selected_alerts, kind="danger", small=True, height=26).pack(side="right", padx=(0, 5))
-        self._button(bar, "启用/暂停", self._toggle_selected_alerts, kind="secondary", small=True, height=26).pack(side="right", padx=(0, 5))
-        self._button(bar, "立即检测", self._manual_check_all_alerts, kind="secondary", small=True, height=26).pack(side="right", padx=(0, 5))
+        bar.pack(fill="x", pady=(1, 4))
+        tk.Label(bar, text="监控规则（双击暂停/启用）", font=(FONT_FAMILY, 9, "bold"), fg=UI_TEXT, bg=UI_BG).pack(side="left")
+        self._button(bar, "清空已触发", self._clear_triggered_alerts, kind="ghost", small=True, height=25).pack(side="right")
+        self._button(bar, "删除选中", self._delete_selected_alerts, kind="danger", small=True, height=25).pack(side="right", padx=(0, 5))
+        self._button(bar, "启用/暂停", self._toggle_selected_alerts, kind="secondary", small=True, height=25).pack(side="right", padx=(0, 5))
+        self._button(bar, "立即检测", self._manual_check_all_alerts, kind="secondary", small=True, height=25).pack(side="right", padx=(0, 5))
 
         cols = ["status", "name", "cond", "price", "change_pct", "time"]
         heads = ["状态", "名称", "预警条件", "当前价", "当前涨跌", "触发时间"]
@@ -15964,15 +16024,81 @@ setInterval(function(){if(!document.hidden)load();},5000);
         self.alert_tree.bind("<Double-1>", lambda _e: self._toggle_selected_alerts())
         self.alert_tree.bind("<Delete>", lambda _e: self._delete_selected_alerts())
 
-        log_card = tk.Frame(parent, bg=UI_BG, padx=10)
-        log_card.pack(fill="x", pady=(0, 8))
-        tk.Label(log_card, text="触发记录（最近 50 条，自动保存到 alerts.json）", font=(FONT_FAMILY, 8, "bold"), fg=UI_MUTED, bg=UI_BG, anchor="w").pack(fill="x")
-        lt = tk.Text(log_card, height=4, wrap="none", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#0D131D", relief="flat", highlightthickness=1, highlightbackground=UI_BORDER, state="disabled", padx=8, pady=4)
-        lt.pack(fill="x", pady=(3, 0))
+        log_card = tk.Frame(sec2_body, bg=UI_BG, padx=10)
+        log_card.pack(fill="x", pady=(0, 6))
+        tk.Label(log_card, text="触发记录（最近 50 条）", font=(FONT_FAMILY, 8, "bold"), fg=UI_MUTED, bg=UI_BG, anchor="w").pack(fill="x")
+        lt = tk.Text(log_card, height=3, wrap="none", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#0D131D", relief="flat", highlightthickness=1, highlightbackground=UI_BORDER, state="disabled", padx=8, pady=3)
+        lt.pack(fill="x", pady=(2, 0))
         self.alert_log_text = lt
         self._render_alert_log()
         self._render_alerts_table()
+        self._refresh_strat_sec2_visibility()
 
+    def _refresh_strat_sec1_visibility(self) -> None:
+        root = getattr(self, "_alerts_root_frame", None)
+        if root is not None and root.winfo_exists():
+            root.rowconfigure(0, weight=3 if self._strat_sec1_open else 0, minsize=36)
+        if self._strat_sec1_open:
+            self._strat_sec1_body.pack(fill="both", expand=True, padx=10, pady=(0, 2))
+            self._strat_sec1_fold_lbl.configure(text="▼ 策略加减仓预警（S1/S2/S3 组合 · 点击标题折叠）")
+        else:
+            self._strat_sec1_body.pack_forget()
+            self._strat_sec1_fold_lbl.configure(text="▶ 策略加减仓预警（已折叠 · 点击标题展开）")
+
+    def _refresh_strat_sec2_visibility(self) -> None:
+        root = getattr(self, "_alerts_root_frame", None)
+        if root is not None and root.winfo_exists():
+            root.rowconfigure(1, weight=2 if self._strat_sec2_open else 0, minsize=36)
+        if self._strat_sec2_open:
+            self._strat_sec2_body.pack(fill="both", expand=True)
+            self._strat_sec2_fold_lbl.configure(text="▼ 添加预警与监控规则（占比小 · 点击标题折叠）")
+        else:
+            self._strat_sec2_body.pack_forget()
+            self._strat_sec2_fold_lbl.configure(text="▶ 添加预警与监控规则（已折叠 · 点击标题展开）")
+
+    def _toggle_alerts_sec1_fold(self) -> None:
+        self._strat_sec1_open = not self._strat_sec1_open
+        prefs = self._load_ui_prefs() if hasattr(self, "_load_ui_prefs") else {}
+        prefs["alerts_sec1_open"] = self._strat_sec1_open
+        self._save_ui_prefs(prefs) if hasattr(self, "_save_ui_prefs") else None
+        self._refresh_strat_sec1_visibility()
+
+    def _toggle_alerts_sec2_fold(self) -> None:
+        self._strat_sec2_open = not self._strat_sec2_open
+        prefs = self._load_ui_prefs() if hasattr(self, "_load_ui_prefs") else {}
+        prefs["alerts_sec2_open"] = self._strat_sec2_open
+        self._save_ui_prefs(prefs) if hasattr(self, "_save_ui_prefs") else None
+        self._refresh_strat_sec2_visibility()
+
+    def _refresh_strategy_info_box(self) -> None:
+        box = getattr(self, "_strat_info_text", None)
+        if box is None or not box.winfo_exists():
+            return
+        sp = self._strategy_alert_prefs()
+        up_l = STRATEGY_S3_UP_MAP.get(sp["s3_up_mode"], sp["s3_up_mode"])
+        vol_l = STRATEGY_S3_VOL_MAP.get(sp["s3_vol_mode"], sp["s3_vol_mode"])
+        lines = [
+            "【当前生效规则参数】",
+            f"  S1：科创50 连续 {sp['s1_days']} 天收盘在 MA{sp['s1_period']} 上方。",
+            f"  S2：{sp['s2_board']} 板块主力连续 {sp['s2_days']} 天净流入。",
+            f"  S3：全A成交额 ≥ {sp['turnover_wan']:g} 万亿 · {up_l} · {vol_l} · 连续 {sp['s3_days']} 天。",
+            f"  减仓参考（C1/C2）：科创50连续2日收在MA{sp['s1_period']}下方 或 {sp['s2_board']}主力连续2日净流出。",
+            "",
+            "【加仓组合判定规则】",
+            "  S1 + S2 + S3 → 512100、159327 两个都可加仓",
+            "  S1 + S2（量能未回）→ 159327 可加仓     S1 + S3（资金未转正）→ 512100 可加仓",
+            "  S2 + S3（科创50未收回长线）→ 偏 512100，159327 不加或只加零头",
+        ]
+        d = getattr(self, "_strat_alert_last_data", None)
+        if isinstance(d, dict) and d.get("ok"):
+            lines.extend(["", f"【最新判定】{d.get('add_text', '--')}"])
+        try:
+            box.configure(state="normal")
+            box.delete("1.0", "end")
+            box.insert("1.0", "\n".join(lines))
+            box.configure(state="disabled")
+        except tk.TclError:
+            pass
 
     def _update_alert_form_watchlist_choices(self) -> None:
         if not hasattr(self, "alert_combo_box") or not self.alert_combo_box.winfo_exists():
@@ -16343,13 +16469,20 @@ setInterval(function(){if(!document.hidden)load();},5000);
     def _toggle_strategy_edit_panel(self) -> None:
         if not hasattr(self, "_strat_edit_frame"):
             return
+        if not self._strat_sec1_open:
+            self._strat_sec1_open = True
+            self._refresh_strat_sec1_visibility()
         self._strat_edit_open = not self._strat_edit_open
         if self._strat_edit_open:
-            for wdg in (self._strat_s1_lbl, self._strat_s2_lbl, self._strat_s3_lbl):
+            for wdg in (self._strat_s1_lbl, self._strat_s2_lbl, self._strat_s3_lbl, self._strat_add_lbl, self._strat_cut_lbl, self._strat_info_wrap):
                 wdg.pack_forget()
             self._strat_edit_frame.pack(fill="x", padx=10, pady=(2, 5))
-            for wdg in (self._strat_s1_lbl, self._strat_s2_lbl, self._strat_s3_lbl):
-                wdg.pack(fill="x", pady=(0, 1))
+            self._strat_s1_lbl.pack(fill="x", pady=(2, 2))
+            self._strat_s2_lbl.pack(fill="x", pady=(0, 2))
+            self._strat_s3_lbl.pack(fill="x", pady=(0, 3))
+            self._strat_add_lbl.pack(fill="x", pady=(3, 3))
+            self._strat_cut_lbl.pack(fill="x", pady=(0, 5))
+            self._strat_info_wrap.pack(fill="both", expand=True, padx=10, pady=(0, 8))
             self._strat_edit_btn.configure(text="收起参数 ▴")
         else:
             self._strat_edit_frame.pack_forget()
@@ -16495,6 +16628,10 @@ setInterval(function(){if(!document.hidden)load();},5000);
             self._strat_status_var.set(f"已更新 {now_str} · 有 {unk} 项数据源暂未响应（黄色项），15秒后自动补刷")
         else:
             self._strat_status_var.set(f"已更新 {now_str} · 全部数据源正常 · 每约60秒自动检测")
+        try:
+            self._refresh_strategy_info_box()
+        except Exception:
+            pass
         self._render_strategy_alert_controls()
 
         today_str = datetime.now().strftime("%Y-%m-%d")
