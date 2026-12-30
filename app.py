@@ -2181,6 +2181,310 @@ def evaluate_strategy_signals(turnover_min_yuan: float | None = None, timeout: f
     }
 
 
+# ---------------- 大盘情绪温度 与 自选板块拥挤度预警 ----------------
+CS_DEFAULTS = {
+    "senti_on": True,
+    "crowd_on": True,
+    "muted": True,
+    "low_threshold": 20.0,      # 情绪值 <= 该值视为冰点（默认20）
+    "crowd_threshold": 85.0,    # 拥挤度 >= 该值视为过度拥挤（默认85）
+    "custom_boards": [],        # 手动添加的监控板块名称
+    "excluded_boards": [],      # 用户手动移除掉的自动匹配板块 code
+    "last_senti_date": "",
+    "last_senti_level": 0,
+    "crowd_sig_date": "",
+    "crowd_codes": [],
+}
+
+_STOCK_THEME_HINTS = {
+    "老窖": "白酒", "茅台": "白酒", "五粮液": "白酒", "汾酒": "白酒", "洋河": "白酒",
+    "比亚迪": "乘用车", "宁德": "电池", "隆基": "光伏", "中芯": "半导体", "寒武纪": "半导体",
+}
+
+
+def clean_cs_prefs(raw: dict | None) -> dict:
+    sp = dict(CS_DEFAULTS)
+    if isinstance(raw, dict):
+        for k in sp:
+            if k in raw:
+                sp[k] = raw[k]
+    for bk in ("senti_on", "crowd_on", "muted"):
+        sp[bk] = bool(sp[bk])
+    try:
+        lt = float(sp["low_threshold"])
+        sp["low_threshold"] = round(lt, 1) if 1.0 <= lt <= 50.0 else 20.0
+    except (TypeError, ValueError):
+        sp["low_threshold"] = 20.0
+    try:
+        ct = float(sp["crowd_threshold"])
+        sp["crowd_threshold"] = round(ct, 1) if 50.0 <= ct <= 99.0 else 85.0
+    except (TypeError, ValueError):
+        sp["crowd_threshold"] = 85.0
+    for lk, cap in (("custom_boards", 40), ("excluded_boards", 200), ("crowd_codes", 60)):
+        vals = sp.get(lk)
+        vals = vals if isinstance(vals, list) else []
+        sp[lk] = [str(x)[:40] for x in vals if str(x).strip()][:cap]
+    sp["last_senti_date"] = str(sp.get("last_senti_date") or "")
+    try:
+        sp["last_senti_level"] = max(0, min(2, int(sp.get("last_senti_level") or 0)))
+    except (TypeError, ValueError):
+        sp["last_senti_level"] = 0
+    sp["crowd_sig_date"] = str(sp.get("crowd_sig_date") or "")
+    return sp
+
+
+def compute_market_sentiment(up: int, down: int, limit_up: int, limit_down: int, avg_index_pct: float, rsi14: float | None, low_threshold: float = 20.0) -> dict:
+    """纯函数：合成 0~100 大盘情绪温度。越低越冰，极度冰点容易酝酿超跌反弹。"""
+    tot = max(1, int(up) + int(down))
+    breadth = (float(up) / tot) * 100.0
+    limit_score = max(0.0, min(100.0, 50.0 + (int(limit_up) - int(limit_down)) * 1.2))
+    mom_score = max(0.0, min(100.0, 50.0 + float(avg_index_pct) * 16.0))
+    rsi_s = max(0.0, min(100.0, float(rsi14 if rsi14 is not None else 50.0)))
+    score = round(0.35 * breadth + 0.20 * limit_score + 0.25 * mom_score + 0.20 * rsi_s, 1)
+    score = max(0.0, min(100.0, score))
+    if score <= 12:
+        band, color, desc = "极度冰点", "#00D4FF", "恐慌充分释放、超卖严重，属于情绪冰点区，容易酝酿超跌反弹"
+        level = 2
+    elif score <= low_threshold:
+        band, color, desc = "情绪冰点", "#4DA3FF", "市场情绪进入冰点区，继续下杀动能趋缓，易出现超跌反弹"
+        level = 1
+    elif score < 40:
+        band, color, desc = "偏冷低迷", "#7CC4FF", "跌多涨少、情绪偏弱但未到冰点阈值，观望等待修复信号"
+        level = 0
+    elif score < 65:
+        band, color, desc = "中性震荡", "#C7D3E3", "多空力量相对均衡，按个股/板块自身节奏操作"
+        level = 0
+    elif score < 80:
+        band, color, desc = "活跃偏热", "#F5B544", "市场情绪较活跃，注意控制追高节奏"
+        level = 0
+    else:
+        band, color, desc = "过热亢奋", "#F6465D", "情绪过热，谨防高位获利盘兑现与退潮"
+        level = 0
+    # 若阈值本身高于12但分数<=12且<=阈值，也标为 level 2（更深冰点的信号）
+    if score <= low_threshold and score <= 12:
+        level = 2
+    return {
+        "score": score, "band": band, "color": color, "desc": desc, "level": level,
+        "up_ratio": round(breadth, 1), "rsi14": round(rsi_s, 1), "avg_pct": round(avg_index_pct, 2),
+        "up": int(up), "down": int(down), "limit_up": int(limit_up), "limit_down": int(limit_down),
+    }
+
+
+def compute_crowding_score(amt_pctile: float, turnover_rate: float, volume_ratio: float, change_d20: float) -> float:
+    """纯函数：板块拥挤度 0~100 = 成交额分位(30%) + 换手率(25%) + 量比(20%) + 20日涨幅透支(25%)。"""
+    to_s = max(0.0, min(100.0, float(turnover_rate or 0.0) / 8.0 * 100.0))
+    vr_s = max(0.0, min(100.0, (float(volume_ratio or 1.0) - 0.6) / 1.9 * 100.0))
+    tr_s = max(0.0, min(100.0, 20.0 + float(change_d20 or 0.0) * 2.5))
+    ap = max(0.0, min(100.0, float(amt_pctile or 0.0)))
+    return round(0.30 * ap + 0.25 * to_s + 0.20 * vr_s + 0.25 * tr_s, 1)
+
+
+def clean_board_short(name: str) -> str:
+    n = str(name or "").strip()
+    for suf in ("概念", "指数"):
+        if n.endswith(suf) and len(n) > len(suf):
+            n = n[:-len(suf)]
+            break
+    for suf in ("Ⅱ", "Ⅲ", "II", "III"):
+        if n.endswith(suf) and len(n) > len(suf):
+            n = n[:-len(suf)]
+            break
+    return n.strip()
+
+
+def match_tencent_board(query: str, boards_pool: list[dict]) -> dict | None:
+    """把板块关键词/名称匹配到腾讯板块列表（优先精确清洗名、再行业优先与最长重合）。"""
+    q = clean_board_short(query)
+    if not q:
+        return None
+    exact = []
+    partial = []
+    for b in boards_pool:
+        bn = str(b.get("name") or "")
+        cb = clean_board_short(bn)
+        if not cb:
+            continue
+        is_hy = 1 if b.get("_btype") == "hy2" else 0
+        if cb == q or bn == query:
+            exact.append((is_hy, -len(bn), b))
+        elif (len(cb) >= 2 and cb in q) or (len(q) >= 2 and q in cb):
+            overlap = min(len(q), len(cb))
+            partial.append((overlap, is_hy, -abs(len(cb) - len(q)), b))
+    if exact:
+        exact.sort(key=lambda x: (-x[0], x[1]))
+        return exact[0][2]
+    if partial:
+        partial.sort(key=lambda x: (-x[0], -x[1], x[2]))
+        return partial[0][3]
+    return None
+
+
+def etf_theme_candidates(name: str) -> list[str]:
+    n = str(name or "").strip()
+    out = []
+    if "ETF" in n.upper():
+        idx = n.upper().find("ETF")
+        theme = n[:idx].strip()
+    elif "基金" in n:
+        theme = n.split("基金")[0].strip()
+    else:
+        theme = n
+    if theme:
+        out.append(theme)
+        for pre in ("港股通", "港股", "恒生", "沪港深", "中证", "国证", "MSCI", "创业板"):
+            if theme.startswith(pre) and len(theme) > len(pre) + 1:
+                sub = theme[len(pre):]
+                if sub not in out:
+                    out.append(sub)
+                break
+    # 常见简称映射
+    for alias in list(out) + [n]:
+        if alias == "酒" and "白酒" not in out:
+            out.append("白酒")
+        if "创新药" in alias and "创新药" not in out:
+            out.append("创新药")
+    if not out and n:
+        for k, v in _STOCK_THEME_HINTS.items():
+            if k in n:
+                out.append(v)
+    else:
+        for k, v in _STOCK_THEME_HINTS.items():
+            if k in n and v not in out:
+                out.append(v)
+    return out
+
+
+def build_crowding_rows(target_boards: dict[str, dict], all_boards: list[dict], board_watch_map: dict[str, str], high_threshold: float) -> list[dict]:
+    """纯函数：计算各监控板块拥挤度、等级与风险说明，按拥挤度降序排列。"""
+    amts = sorted(float(b.get("amount_yuan") or 0.0) for b in all_boards)
+    n = len(amts)
+    import bisect
+    rows = []
+    for code, meta in target_boards.items():
+        amt = float(meta.get("amount_yuan") or 0.0)
+        pctile = (bisect.bisect_right(amts, amt) / n * 100.0) if n else 50.0
+        to_r = float(meta.get("turnover_rate") or 0.0)
+        vr = float(meta.get("volume_ratio") or 1.0)
+        d20 = float(meta.get("change_d20") if meta.get("change_d20") is not None else 0.0)
+        score = compute_crowding_score(pctile, to_r, vr, d20)
+        chg = meta.get("change_pct")
+        inflow = meta.get("main_inflow")
+        if score >= high_threshold:
+            if (inflow is not None and inflow < 0) or (chg is not None and chg < 0):
+                lv, col = "过度拥挤·变盘风险", "#FF7585"
+                note = "高拥挤+资金/价格走弱"
+            else:
+                lv, col = "过度拥挤·防变盘", "#FF7585"
+                note = "交易拥挤度过高"
+        elif score >= min(75.0, high_threshold - 5):
+            lv, col, note = "偏拥挤", "#F5B544", "热度偏高"
+        elif score >= 60:
+            lv, col, note = "较活跃", "#F5B544", ""
+        elif score >= 40:
+            lv, col, note = "正常", "#7CC4FF", ""
+        else:
+            lv, col, note = "冷清", "#8E9EB5", ""
+        rows.append({
+            "code": code, "name": meta.get("name", code),
+            "watch": board_watch_map.get(code, "--"),
+            "crowd": score, "level": lv, "color": col, "note": note,
+            "change_pct": chg, "turnover_rate": to_r, "volume_ratio": vr, "change_d20": d20,
+            "main_inflow": inflow, "amount_yuan": amt,
+        })
+    rows.sort(key=lambda r: r["crowd"], reverse=True)
+    return rows
+
+
+def fetch_sentiment_and_crowding(watchlist_secids: list[str], cs_prefs: dict) -> dict:
+    """后台工作线程调用：拉全市场快照、指数报价、板块列表计算情绪值与板块拥挤度。"""
+    import stock_client
+    sp = clean_cs_prefs(cs_prefs)
+    snap = stock_client.fetch_market_snapshot(10, False) or {}
+    up = int(snap.get("up") or 0)
+    down = int(snap.get("down") or 0)
+    lu = int(snap.get("limit_up") or 0)
+    ld = int(snap.get("limit_down") or 0)
+
+    idx_ids = ["1.000001", "0.399001", "0.399006", "1.000688"]
+    try:
+        qs = stock_client._fetch_tencent_quotes(idx_ids + list(watchlist_secids or [])[:50], 6) or {}
+    except Exception:
+        qs = {}
+    pcts = [float(qs[s].change_percent) for s in idx_ids if qs.get(s) and qs[s].change_percent is not None]
+    avg_pct = sum(pcts) / len(pcts) if pcts else 0.0
+
+    rsi14 = None
+    try:
+        sh_rows = _tx_daily_kline_rows("1.000001", 45, 8.0)
+        closes = [float(c) for _d, c, _a in sh_rows if c and c > 0]
+        if closes:
+            rsi14 = stock_client.calculate_technicals(closes).get("rsi14")
+    except Exception:
+        rsi14 = None
+
+    senti = compute_market_sentiment(up, down, lu, ld, avg_pct, rsi14, sp["low_threshold"])
+    senti["up"], senti["down"], senti["limit_up"], senti["limit_down"] = up, down, lu, ld
+
+    hy2 = stock_client.fetch_boards("hy2", timeout=8, force=False) or []
+    gn = stock_client.fetch_boards("gn", timeout=8, force=False) or []
+    gn_clean = [b for b in gn if not any(w in str(b.get("name", "")) for w in NON_THEME_BOARD_WORDS) and (b.get("total_count") or 0) > 0]
+    pool = []
+    for b in hy2:
+        row = dict(b)
+        row["_btype"] = "hy2"
+        pool.append(row)
+    for b in gn_clean:
+        row = dict(b)
+        row["_btype"] = "gn"
+        pool.append(row)
+    if not pool:
+        raise RuntimeError("板块列表为空，无法计算拥挤度")
+
+    target_boards: dict[str, dict] = {}
+    board_watch_map: dict[str, str] = {}
+    unmapped = []
+
+    def add_watch_to_board(b, label):
+        code = str(b["code"])
+        target_boards[code] = b
+        prev = board_watch_map.get(code, "")
+        if label and label not in prev:
+            board_watch_map[code] = (prev + "、" + label) if prev else label
+
+    for sid in list(watchlist_secids or []):
+        q = qs.get(sid)
+        nm = q.name if q and q.name else str(sid)
+        label = nm[:8]
+        cands = etf_theme_candidates(nm)
+        matched = None
+        for c in cands:
+            matched = match_tencent_board(c, pool)
+            if matched:
+                break
+        if matched:
+            add_watch_to_board(matched, label)
+        else:
+            unmapped.append(nm)
+
+    for bname in sp["custom_boards"]:
+        mb = match_tencent_board(bname, pool)
+        if mb:
+            add_watch_to_board(mb, f"手动:{mb['name'][:6]}")
+        else:
+            unmapped.append(f"自定义「{bname}」未匹配")
+
+    for ex_code in sp["excluded_boards"]:
+        target_boards.pop(ex_code, None)
+
+    rows = build_crowding_rows(target_boards, pool, board_watch_map, sp["crowd_threshold"])
+    hot_rows = [r for r in rows if r["crowd"] >= sp["crowd_threshold"]]
+    return {
+        "ok": True, "time": datetime.now().strftime("%H:%M:%S"),
+        "senti": senti, "crowd_rows": rows, "hot_rows": hot_rows, "unmapped": unmapped[:8],
+        "monitored_count": len(rows), "prefs": sp,
+    }
+
+
 ALERT_CONDITIONS = (
     ("price_above", "价格高于"),
     ("price_below", "价格低于"),
@@ -7389,6 +7693,10 @@ class NewsApp(tk.Tk):
         elif idx == 4:
             self._render_alerts_table()
             self._update_alert_form_watchlist_choices()
+            try:
+                self._cs_tick(force=False)
+            except Exception:
+                pass
         elif idx == getattr(self, "_plan_overview_tab_index", 5):
             self._render_plan_overview()
             self._update_alert_badge()
@@ -11888,8 +12196,9 @@ setInterval(function(){if(!document.hidden)load();},5000);
         try:
             return {
                 "ok": True, "time": datetime.now().strftime("%H:%M:%S"),
-                "build_marker": "sec_collapse_v1",
+                "build_marker": "cs_crowd_v1",
                 "running": bool(getattr(self, "_strat_alert_running", False)),
+                "cs_data": getattr(self, "_cs_last_data", None),
                 "prefs": self._strategy_alert_prefs(),
                 "data": getattr(self, "_strat_alert_last_data", None),
             }
@@ -15853,9 +16162,11 @@ setInterval(function(){if(!document.hidden)load();},5000);
         self._strat_sec2_open = bool(prefs.get("alerts_sec2_open", True))
         self._alerts_root_frame = parent
 
+        self._cs_sec_open = bool(prefs.get("cs_sec_open", True))
         parent.columnconfigure(0, weight=1)
         parent.rowconfigure(0, weight=3 if self._strat_sec1_open else 0, minsize=36)
-        parent.rowconfigure(1, weight=2 if self._strat_sec2_open else 0, minsize=36)
+        parent.rowconfigure(1, weight=3 if self._cs_sec_open else 0, minsize=36)
+        parent.rowconfigure(2, weight=2 if self._strat_sec2_open else 0, minsize=36)
 
         # ================= 区块一：策略加减仓预警（占比较大，可独立折叠） =================
         sec1 = tk.Frame(parent, bg=UI_BG)
@@ -15954,10 +16265,14 @@ setInterval(function(){if(!document.hidden)load();},5000);
         self._refresh_strat_sec1_visibility()
         self._refresh_strategy_info_box()
         self.after(2000, lambda: self._strategy_alert_tick(force=False))
+        self.after(3800, lambda: self._cs_tick(force=False))
 
         # ================= 区块二：添加预警与监控规则（占比较小，可独立折叠） =================
+        # ================= 区块三：大盘情绪与板块拥挤度（插在中间，row=1） =================
+        self._build_cs_section(parent)
+
         sec2 = tk.Frame(parent, bg=UI_BG)
-        sec2.grid(row=1, column=0, sticky="nsew", padx=0, pady=0)
+        sec2.grid(row=2, column=0, sticky="nsew", padx=0, pady=0)
         self._strat_sec2_outer = sec2
 
         head2 = tk.Frame(sec2, bg="#162236", highlightthickness=1, highlightbackground=UI_BORDER, padx=10)
@@ -16048,7 +16363,7 @@ setInterval(function(){if(!document.hidden)load();},5000);
     def _refresh_strat_sec2_visibility(self) -> None:
         root = getattr(self, "_alerts_root_frame", None)
         if root is not None and root.winfo_exists():
-            root.rowconfigure(1, weight=2 if self._strat_sec2_open else 0, minsize=36)
+            root.rowconfigure(2, weight=2 if self._strat_sec2_open else 0, minsize=36)
         if self._strat_sec2_open:
             self._strat_sec2_body.pack(fill="both", expand=True)
             self._strat_sec2_fold_lbl.configure(text="▼ 添加预警与监控规则（占比小 · 点击标题折叠）")
@@ -16539,6 +16854,7 @@ setInterval(function(){if(!document.hidden)load();},5000);
         if getattr(self, "closed", False):
             return
         self._collect_strategy_alert_result()
+        self._collect_cs_result()
         try:
             self.after(800, self._strategy_alert_collect_loop)
         except (tk.TclError, RuntimeError):
@@ -16686,9 +17002,371 @@ setInterval(function(){if(!document.hidden)load();},5000);
             except Exception:
                 pass
 
+    # ---------- 大盘情绪温度与自选板块拥挤度（UI与后台调度） ----------
+    def _cs_prefs(self) -> dict:
+        prefs = self._load_ui_prefs() if hasattr(self, "_load_ui_prefs") else {}
+        raw = prefs.get("cs_sentiment") if isinstance(prefs.get("cs_sentiment"), dict) else {}
+        return clean_cs_prefs(raw)
+
+    def _save_cs_prefs(self, sp: dict) -> None:
+        prefs = self._load_ui_prefs() if hasattr(self, "_load_ui_prefs") else {}
+        prefs["cs_sentiment"] = clean_cs_prefs(sp)
+        self._save_ui_prefs(prefs) if hasattr(self, "_save_ui_prefs") else None
+
+    def _build_cs_section(self, parent: tk.Frame) -> None:
+        sp = self._cs_prefs()
+        self._cs_running = False
+        self._cs_last_mono = 0.0
+        self._cs_result_box = None
+        self._cs_last_data = None
+        self._cs_low_var = tk.StringVar(value=f"{sp['low_threshold']:g}")
+        self._cs_th_var = tk.StringVar(value=f"{sp['crowd_threshold']:g}")
+        self._cs_muted_var = tk.BooleanVar(value=bool(sp["muted"]))
+        self._cs_add_board_var = tk.StringVar()
+
+        sec = tk.Frame(parent, bg=UI_BG)
+        sec.grid(row=1, column=0, sticky="nsew", padx=0, pady=0)
+        self._cs_sec_outer = sec
+
+        head = tk.Frame(sec, bg="#142A2B", highlightthickness=1, highlightbackground="#24504E", padx=10)
+        head.pack(fill="x", padx=10, pady=(4, 2))
+        self._cs_fold_lbl = tk.Label(head, text="", font=(FONT_FAMILY, 9, "bold"), fg="#4CD2D0", bg="#142A2B", cursor="hand2")
+        self._cs_fold_lbl.pack(side="left", pady=5)
+        self._cs_fold_lbl.bind("<Button-1>", lambda _e: self._toggle_cs_section())
+
+        self._button(head, "刷新情绪/拥挤度", lambda: self._cs_tick(force=True), kind="secondary", small=True, height=25).pack(side="right", padx=(4, 0), pady=3)
+        self._cs_save_param_btn = self._button(head, "保存阈值", self._save_cs_params, kind="secondary", small=True, height=25)
+        self._cs_save_param_btn.pack(side="right", padx=(0, 4), pady=3)
+        tk.Label(head, text="拥挤≥", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#142A2B").pack(side="right")
+        e_th = tk.Entry(head, textvariable=self._cs_th_var, width=5, font=(MONO_FAMILY, 9), fg="#FFFFFF", bg=UI_CARD, relief="flat", highlightthickness=1, highlightbackground="#4DA3FF")
+        e_th.pack(side="right", padx=(2, 8), ipady=1)
+        e_th.bind("<Return>", self._save_cs_params)
+        tk.Label(head, text="冰点≤", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#142A2B").pack(side="right")
+        e_low = tk.Entry(head, textvariable=self._cs_low_var, width=4, font=(MONO_FAMILY, 9), fg="#FFFFFF", bg=UI_CARD, relief="flat", highlightthickness=1, highlightbackground="#4DA3FF")
+        e_low.pack(side="right", padx=(2, 4), ipady=1)
+        e_low.bind("<Return>", self._save_cs_params)
+        self._cs_th_entry = e_th
+        self._cs_low_entry = e_low
+
+        body = tk.Frame(sec, bg="#122024", highlightthickness=1, highlightbackground="#24504E")
+        self._cs_sec_body = body
+
+        ctrl = tk.Frame(body, bg="#122024", padx=10)
+        ctrl.pack(fill="x", pady=(5, 3))
+        self._cs_senti_btn = tk.Button(ctrl, text="", command=lambda: self._toggle_cs_switch("senti_on"), relief="flat", bd=0, cursor="hand2", font=(FONT_FAMILY, 8, "bold"), padx=9, pady=3)
+        self._cs_senti_btn.pack(side="left", padx=(0, 5))
+        self._cs_crowd_btn = tk.Button(ctrl, text="", command=lambda: self._toggle_cs_switch("crowd_on"), relief="flat", bd=0, cursor="hand2", font=(FONT_FAMILY, 8, "bold"), padx=9, pady=3)
+        self._cs_crowd_btn.pack(side="left", padx=(0, 6))
+        tk.Checkbutton(
+            ctrl, text="静音", variable=self._cs_muted_var, command=self._on_cs_muted_changed,
+            font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#122024", selectcolor=UI_CARD,
+            activebackground="#122024", activeforeground=UI_TEXT, bd=0, highlightthickness=0,
+        ).pack(side="left")
+        self._cs_status_var = tk.StringVar(value="大盘情绪与拥挤度准备中（冰点≤20易反弹 · 拥挤≥85防变盘）")
+        tk.Label(ctrl, textvariable=self._cs_status_var, font=(FONT_FAMILY, 8), fg="#7CC4FF", bg="#122024").pack(side="right")
+
+        mid = tk.Frame(body, bg="#122024", padx=10)
+        mid.pack(fill="both", expand=True)
+        mid.columnconfigure(0, weight=0, minsize=300)
+        mid.columnconfigure(1, weight=1)
+        mid.rowconfigure(0, weight=1)
+
+        # 左侧：情绪温度大卡
+        lbox = tk.Frame(mid, bg="#0D171A", highlightthickness=1, highlightbackground=UI_BORDER, padx=10, pady=8)
+        lbox.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        self._cs_score_var = tk.StringVar(value="情绪温度 --")
+        self._cs_score_lbl = tk.Label(lbox, textvariable=self._cs_score_var, font=(FONT_FAMILY, 18, "bold"), fg="#7CC4FF", bg="#0D171A", anchor="w")
+        self._cs_score_lbl.pack(anchor="w")
+        self._cs_band_var = tk.StringVar(value="正在计算涨跌家数、涨跌停与超卖指标…")
+        self._cs_band_lbl = tk.Label(lbox, textvariable=self._cs_band_var, font=(FONT_FAMILY, 9, "bold"), fg="#C7D3E3", bg="#0D171A", anchor="w", justify="left", wraplength=270)
+        self._cs_band_lbl.pack(fill="x", pady=(4, 4))
+        self._cs_breadth_var = tk.StringVar(value="涨跌家数：--")
+        self._cs_idx_var = tk.StringVar(value="指数动能 / RSI14：--")
+        tk.Label(lbox, textvariable=self._cs_breadth_var, font=(FONT_FAMILY, 8), fg="#AFC0D6", bg="#0D171A", anchor="w").pack(fill="x", pady=(2, 1))
+        tk.Label(lbox, textvariable=self._cs_idx_var, font=(FONT_FAMILY, 8), fg="#AFC0D6", bg="#0D171A", anchor="w").pack(fill="x", pady=(0, 4))
+        tk.Label(lbox, text="原理：冰点(≤阈值)代表恐慌超卖、易反弹；分数越低越冰。", font=(FONT_FAMILY, 7), fg=UI_MUTED, bg="#0D171A", anchor="w").pack(fill="x", side="bottom")
+
+        # 右侧：自选相关板块拥挤度表 + 手动增删板块
+        rbox = tk.Frame(mid, bg="#122024")
+        rbox.grid(row=0, column=1, sticky="nsew")
+        rbox.rowconfigure(0, weight=1)
+        rbox.columnconfigure(0, weight=1)
+
+        ccols = ["name", "watch", "crowd", "level", "change_pct", "turnover_rate", "change_d20", "main_inflow"]
+        cheads = ["监控板块", "对应自选", "拥挤度", "状态", "今日", "换手率", "20日", "主力净流入"]
+        cws = [84, 96, 52, 112, 60, 58, 56, 84]
+        holder = tk.Frame(rbox, bg="#122024")
+        holder.grid(row=0, column=0, sticky="nsew")
+        self.cs_tree = self._pro_tree(holder, ccols, cheads, cws, selectmode="browse")
+        self.cs_tree.tag_configure("crowd_hot", foreground="#FF7585")
+        self.cs_tree.tag_configure("crowd_warm", foreground="#F5B544")
+        self.cs_tree.tag_configure("crowd_calm", foreground="#D5E0F0")
+
+        bar = tk.Frame(rbox, bg="#122024")
+        bar.grid(row=1, column=0, sticky="ew", pady=(3, 0))
+        tk.Label(bar, text="加板块监控:", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#122024").pack(side="left")
+        e_add = tk.Entry(bar, textvariable=self._cs_add_board_var, width=12, font=(FONT_FAMILY, 8), fg=UI_TEXT, bg=UI_CARD, relief="flat", highlightthickness=1, highlightbackground=UI_BORDER)
+        e_add.pack(side="left", padx=(3, 3), ipady=1)
+        e_add.bind("<Return>", self._add_cs_board)
+        self._button(bar, "添加", self._add_cs_board, kind="secondary", small=True, height=24).pack(side="left")
+        self._button(bar, "移除选中板块", self._remove_cs_board, kind="ghost", small=True, height=24).pack(side="left", padx=(5, 0))
+        self._button(bar, "重置为自选映射", self._reset_cs_boards, kind="ghost", small=True, height=24).pack(side="right")
+
+        self._cs_unmapped_var = tk.StringVar(value="")
+        tk.Label(body, textvariable=self._cs_unmapped_var, font=(FONT_FAMILY, 7), fg=UI_MUTED, bg="#122024", anchor="w", padx=10).pack(fill="x", pady=(0, 4))
+
+        self._render_cs_switches()
+        self._refresh_cs_visibility()
+
+    def _refresh_cs_visibility(self) -> None:
+        root = getattr(self, "_alerts_root_frame", None)
+        if root is not None and root.winfo_exists():
+            root.rowconfigure(1, weight=3 if self._cs_sec_open else 0, minsize=36)
+        if self._cs_sec_open:
+            self._cs_sec_body.pack(fill="both", expand=True, padx=10, pady=(0, 2))
+            self._cs_fold_lbl.configure(text="▼ 大盘情绪温度与自选板块拥挤度预警（点击标题折叠）")
+        else:
+            self._cs_sec_body.pack_forget()
+            self._cs_fold_lbl.configure(text="▶ 大盘情绪温度与自选板块拥挤度预警（已折叠 · 点击展开）")
+
+    def _toggle_cs_section(self) -> None:
+        self._cs_sec_open = not self._cs_sec_open
+        prefs = self._load_ui_prefs() if hasattr(self, "_load_ui_prefs") else {}
+        prefs["cs_sec_open"] = self._cs_sec_open
+        self._save_ui_prefs(prefs) if hasattr(self, "_save_ui_prefs") else None
+        self._refresh_cs_visibility()
+
+    def _render_cs_switches(self) -> None:
+        sp = self._cs_prefs()
+        if getattr(self, "_cs_senti_btn", None) is not None:
+            on = sp["senti_on"]
+            self._cs_senti_btn.configure(
+                text="冰点预警：开" if on else "冰点预警：关",
+                bg="#1D4E89" if on else "#2A3546", fg="#FFFFFF" if on else "#8E9EB5",
+                activebackground="#2664AC", activeforeground="#FFFFFF",
+            )
+        if getattr(self, "_cs_crowd_btn", None) is not None:
+            on = sp["crowd_on"]
+            self._cs_crowd_btn.configure(
+                text="拥挤变盘预警：开" if on else "拥挤变盘预警：关",
+                bg="#7A2E3D" if on else "#2A3546", fg="#FFFFFF" if on else "#8E9EB5",
+                activebackground="#93394B", activeforeground="#FFFFFF",
+            )
+
+    def _toggle_cs_switch(self, key: str) -> None:
+        sp = self._cs_prefs()
+        sp[key] = not bool(sp.get(key, True))
+        self._save_cs_prefs(sp)
+        self._render_cs_switches()
+        label = "冰点预警" if key == "senti_on" else "拥挤变盘预警"
+        self._toast(f"{label}已{'开启' if sp[key] else '关闭'}")
+        if sp[key]:
+            self._cs_tick(force=True)
+
+    def _on_cs_muted_changed(self) -> None:
+        sp = self._cs_prefs()
+        sp["muted"] = bool(self._cs_muted_var.get())
+        self._save_cs_prefs(sp)
+
+    def _save_cs_params(self, _event=None):
+        try:
+            lt = float(str(self._cs_low_var.get()).strip())
+            ct = float(str(self._cs_th_var.get()).strip())
+            if not 1.0 <= lt <= 50.0 or not 50.0 <= ct <= 99.0:
+                raise ValueError
+        except (ValueError, tk.TclError):
+            self._toast("阈值范围：冰点 1~50，拥挤度 50~99")
+            sp = self._cs_prefs()
+            self._cs_low_var.set(f"{sp['low_threshold']:g}")
+            self._cs_th_var.set(f"{sp['crowd_threshold']:g}")
+            return "break"
+        sp = self._cs_prefs()
+        sp["low_threshold"] = round(lt, 1)
+        sp["crowd_threshold"] = round(ct, 1)
+        self._save_cs_prefs(sp)
+        self._cs_low_var.set(f"{sp['low_threshold']:g}")
+        self._cs_th_var.set(f"{sp['crowd_threshold']:g}")
+        self._toast(f"已保存：情绪冰点≤{lt:g}，板块拥挤≥{ct:g}")
+        self._cs_tick(force=True)
+        return "break"
+
+    def _add_cs_board(self, _event=None):
+        name = self._cs_add_board_var.get().strip()
+        if not name:
+            self._toast("请输入板块名称，例如 半导体、白酒、创新药")
+            return "break"
+        sp = self._cs_prefs()
+        if name not in sp["custom_boards"]:
+            sp["custom_boards"].append(name)
+        self._save_cs_prefs(sp)
+        self._cs_add_board_var.set("")
+        self._cs_tick(force=True)
+        return "break"
+
+    def _remove_cs_board(self) -> None:
+        sel = self.cs_tree.selection()
+        if not sel:
+            self._toast("请先在拥挤度表里选中要移除的板块")
+            return
+        bcode = sel[0].split("|", 1)[0] if "|" in sel[0] else sel[0]
+        # 用 iid 映射回 code
+        row_code = getattr(self, "_cs_iid_code", {}).get(sel[0], bcode)
+        sp = self._cs_prefs()
+        sp["excluded_boards"] = list(dict.fromkeys(list(sp["excluded_boards"]) + [row_code]))
+        # 手动添加的板块按名字保存，移除时也按行板块名移除 custom_boards
+        row_name = self.cs_tree.item(sel[0], "values")[0]
+        sp["custom_boards"] = [x for x in sp["custom_boards"] if x != row_name and clean_board_short(x) != clean_board_short(str(row_name))]
+        self._save_cs_prefs(sp)
+        self._cs_tick(force=True)
+
+    def _reset_cs_boards(self) -> None:
+        sp = self._cs_prefs()
+        sp["custom_boards"] = []
+        sp["excluded_boards"] = []
+        self._save_cs_prefs(sp)
+        self._toast("已重置为仅按当前自选自动映射板块")
+        self._cs_tick(force=True)
+
+    def _cs_tick(self, force: bool = False) -> None:
+        if getattr(self, "closed", False) or getattr(self, "_cs_running", False):
+            return
+        sp = self._cs_prefs()
+        now = time.monotonic()
+        if not force and now - getattr(self, "_cs_last_mono", 0.0) < 45.0:
+            return
+        # 若两预警都关闭且已有展示数据，手动刷新以外不重复拉取
+        if not force and not sp["senti_on"] and not sp["crowd_on"] and self._cs_last_data is not None:
+            return
+        self._cs_last_mono = now
+        self._cs_running = True
+        wl_snap = list(getattr(self, "watchlist", []) or [])
+        if hasattr(self, "_cs_status_var") and force:
+            self._cs_status_var.set("正在拉取全市场涨跌家数、板块换手与量比数据…")
+
+        def worker():
+            try:
+                res = fetch_sentiment_and_crowding(wl_snap, sp)
+            except Exception as exc:
+                res = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:60]}"}
+            try:
+                self._cs_result_box = res
+            finally:
+                self._cs_running = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _collect_cs_result(self) -> None:
+        box = getattr(self, "_cs_result_box", None)
+        if box is not None:
+            self._cs_result_box = None
+            self._finish_cs_check(box)
+
+    def _finish_cs_check(self, res: dict) -> None:
+        if getattr(self, "closed", False) or not hasattr(self, "cs_tree"):
+            return
+        if not isinstance(res, dict) or not res.get("ok"):
+            if hasattr(self, "_cs_status_var"):
+                err = (res or {}).get("error", "数据暂缺") if isinstance(res, dict) else "数据暂缺"
+                self._cs_status_var.set(f"拉取失败（60秒自动重试）：{err}")
+            return
+        self._cs_last_data = res
+        s = res["senti"]
+        self._cs_score_var.set(f"情绪温度 {s['score']:.1f} · {s['band']}")
+        self._cs_score_lbl.configure(fg=s["color"])
+        self._cs_band_var.set(s["desc"])
+        self._cs_band_lbl.configure(fg=s["color"])
+        self._cs_breadth_var.set(f"上涨 {s['up']} / 下跌 {s['down']} 家 · 涨停 {s['limit_up']} / 跌停 {s['limit_down']}")
+        self._cs_idx_var.set(f"四大指数均幅 {s['avg_pct']:+.2f}% · 上证RSI14 {s.get('rsi14', 50):.1f}")
+
+        tree = self.cs_tree
+        for iid in tree.get_children():
+            tree.delete(iid)
+        iid_code = {}
+        for idx, r in enumerate(res.get("crowd_rows") or []):
+            iid = f"cs{idx}"
+            iid_code[iid] = r["code"]
+            tag = "crowd_hot" if "过度拥挤" in r["level"] else ("crowd_warm" if r["level"] == "偏拥挤" else "crowd_calm")
+            tree.insert("", "end", iid=iid, values=(
+                r["name"], r["watch"], f"{r['crowd']:.1f}", r["level"],
+                format_percent(r["change_pct"]), f"{r['turnover_rate']:.2f}%", f"{r['change_d20']:+.1f}%", _fmt_inflow(r["main_inflow"]),
+            ), tags=(tag,))
+        self._cs_iid_code = iid_code
+
+        hot_n = len(res.get("hot_rows") or [])
+        self._cs_status_var.set(f"更新 {res['time']} · 监控 {res.get('monitored_count', 0)} 个板块 · {hot_n} 个过度拥挤")
+        unm = res.get("unmapped") or []
+        self._cs_unmapped_var.set(("未自动归入板块的自选/项：" + "、".join(unm[:5]) + "（可在上方手动加对应板块）") if unm else "")
+
+        sp = self._cs_prefs()
+        today = datetime.now().strftime("%Y-%m-%d")
+        fired_msgs = []
+        play_sound = False
+        history_added = False
+        changed = False
+
+        # 1. 大盘情绪冰点预警
+        lv = int(s.get("level") or 0)
+        if sp["senti_on"] and lv > 0:
+            if sp.get("last_senti_date") != today:
+                sp["last_senti_date"] = today
+                sp["last_senti_level"] = 0
+                changed = True
+            if lv > int(sp.get("last_senti_level", 0)):
+                sp["last_senti_level"] = lv
+                changed = True
+                tag = "极度冰点" if lv == 2 else "情绪冰点"
+                msg = f"[{datetime.now().strftime('%m-%d %H:%M:%S')}] 【{tag}反弹预警】大盘情绪温度 {s['score']:.1f}（{s['band']}，阈值≤{sp['low_threshold']:g}）：{s['desc']}。上涨{s['up']}家/下跌{s['down']}家，涨停{s['limit_up']}/跌停{s['limit_down']}。"
+                self._alert_history.append(msg)
+                history_added = True
+                fired_msgs.append(f"【{tag}】情绪值 {s['score']:.1f}，{s['desc']}")
+                if not sp.get("muted", True) and self.alert_sound_var.get():
+                    play_sound = True
+
+        # 2. 板块过度拥挤变盘预警（新进入过度拥挤的板块合并为一条提醒）
+        if sp["crowd_on"]:
+            if sp.get("crowd_sig_date") != today:
+                sp["crowd_sig_date"] = today
+                sp["crowd_codes"] = []
+                changed = True
+            known_codes = set(sp.get("crowd_codes") or [])
+            new_hot = [r for r in (res.get("hot_rows") or []) if r["code"] not in known_codes]
+            if new_hot:
+                sp["crowd_codes"] = list(known_codes | {r["code"] for r in new_hot})
+                changed = True
+                names_str = "、".join(f"{r['name']}({r['crowd']:.1f}{'，资金流出' if (r['main_inflow'] or 0) < 0 else ''})" for r in new_hot[:5])
+                more = f" 等{len(new_hot)}个" if len(new_hot) > 5 else ""
+                msg = f"[{datetime.now().strftime('%m-%d %H:%M:%S')}] 【板块拥挤变盘预警】{names_str}{more} 达到过度拥挤阈值(≥{sp['crowd_threshold']:g})，筹码拥挤易变盘，注意高位分歧/减仓节奏。"
+                self._alert_history.append(msg)
+                history_added = True
+                fired_msgs.append(f"【板块拥挤预警】{names_str}{more} 过度拥挤，注意变盘")
+                if not sp.get("muted", True) and self.alert_sound_var.get():
+                    play_sound = True
+
+        if changed:
+            self._save_cs_prefs(sp)
+        if history_added:
+            self._alert_history = self._alert_history[-50:]
+            try:
+                self._save_alerts()
+            except Exception:
+                pass
+            if hasattr(self, "_render_alert_log"):
+                self._render_alert_log()
+            if hasattr(self, "alert_status_var"):
+                self.alert_status_var.set("最新触发：" + fired_msgs[0])
+        if fired_msgs:
+            self._toast("；".join(fired_msgs)[:140])
+        if play_sound:
+            try:
+                import winsound
+                winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+            except Exception:
+                pass
+
     def _alert_auto_tick(self) -> None:
         try:
             self._strategy_alert_tick(force=False)
+            self._cs_tick(force=False)
         except Exception:
             pass
         now = time.monotonic()
