@@ -2401,9 +2401,206 @@ def build_crowding_rows(target_boards: dict[str, dict], all_boards: list[dict], 
     return rows
 
 
+# ---------------- ETF 真实跟踪指数识别与中证官网官方数据 ----------------
+_ETF_INDEX_MAP_CACHE: dict[str, tuple[float, dict]] = {}
+_INDEX_PERF_CACHE: dict[str, tuple[float, dict]] = {}
+_ETF_INDEX_FILE_LOCK = threading.Lock()
+
+# 常见跟踪标的直查表（无表中条目也会自动走搜索+官网全名核验）
+_ETF_TRACK_KNOWN_CODES = {
+    "中证半导体材料设备主题指数": "931743",
+    "中证1000指数": "000852",
+    "中证酒指数": "399987",
+    "中证香港创新药港币指数": "931787",
+    "中证香港创新药指数": "931787",
+    "沪深300指数": "000300",
+    "中证500指数": "000905",
+    "科创50指数": "000688",
+    "创业板指数": "399006",
+}
+
+
+def _etf_index_disk_cache_path() -> Path:
+    return Path(CONFIG_PATH).with_name("etf_track_index_cache.json")
+
+
+def fetch_etf_tracking_meta(fund_code: str) -> dict | None:
+    """获取 ETF 的跟踪标的名称与对应中证指数代码（优先本地7天缓存）。"""
+    now = time.time()
+    if fund_code in _ETF_INDEX_MAP_CACHE and now - _ETF_INDEX_MAP_CACHE[fund_code][0] < 12 * 3600:
+        return _ETF_INDEX_MAP_CACHE[fund_code][1]
+
+    cache_file = _etf_index_disk_cache_path()
+    disk = {}
+    with _ETF_INDEX_FILE_LOCK:
+        try:
+            if cache_file.exists():
+                import json as _json
+                disk = _json.loads(cache_file.read_text(encoding="utf-8")) or {}
+        except Exception:
+            disk = {}
+    ent = disk.get(fund_code)
+    if isinstance(ent, dict) and ent.get("index_code") and now - float(ent.get("ts") or 0) < 7 * 86400:
+        _ETF_INDEX_MAP_CACHE[fund_code] = (now, ent)
+        return ent
+
+    import requests as _req
+    sess = _req.Session()
+    sess.trust_env = False
+    sess.headers.update({"User-Agent": "Mozilla/5.0"})
+
+    track_name = ""
+    try:
+        html = sess.get(f"https://fundf10.eastmoney.com/jbgk_{fund_code}.html", timeout=6).text
+        m = re.search(r"跟踪标的</th><td>([^<]+)</td>", html)
+        if m:
+            track_name = m.group(1).strip()
+    except Exception:
+        track_name = ""
+
+    if not track_name:
+        return None
+
+    known_code = _ETF_TRACK_KNOWN_CODES.get(track_name)
+    if known_code:
+        ent = {"track_name": track_name, "index_code": known_code, "ts": now}
+        _ETF_INDEX_MAP_CACHE[fund_code] = (now, ent)
+        with _ETF_INDEX_FILE_LOCK:
+            try:
+                disk[fund_code] = ent
+                cache_file.write_text(json.dumps(disk, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+        return ent
+
+    # 通用解析：东财搜索候选代码 -> 中证官网 index-perf 全名相似度核验
+    def norm_t(n: str) -> str:
+        n = str(n or "")
+        for tok in ("收益率", "指数", "主题", "港币", "港元", "人民币", "（", "）", "(", ")"):
+            n = n.replace(tok, "")
+        return n.strip()
+
+    keywords = []
+    t0 = norm_t(track_name)
+    if t0:
+        keywords.append(t0)
+        keywords.append(t0.replace("中证", "", 1) if t0.startswith("中证") else t0)
+    candidates: list[str] = []
+    for kw in keywords:
+        if len(kw) < 2:
+            continue
+        try:
+            r = sess.get(
+                "https://searchapi.eastmoney.com/api/suggest/get",
+                params={"input": kw, "type": "14", "token": "D43BF722C8E33BDC906FB0160C6D9303", "count": 10},
+                timeout=5,
+            ).json()
+            for x in ((r.get("QuotationCodeTable") or {}).get("Data") or []):
+                c = str(x.get("Code") or "")
+                if re.fullmatch(r"\d{6}", c) and c not in candidates:
+                    candidates.append(c)
+        except Exception:
+            continue
+    best = None
+    best_score = -1.0
+    nt = norm_t(track_name)
+    for c in candidates[:8]:
+        try:
+            data = fetch_csindex_index_perf(c)
+            if not data:
+                continue
+            full_nm = str(data.get("index_name_all") or "")
+            nf = norm_t(full_nm)
+            if nf == nt and nt:
+                score = 100.0
+            elif nt and (nt in nf or nf in nt):
+                score = 80.0
+            else:
+                # 字符重合度兜底
+                inter = len(set(nt) & set(nf))
+                score = inter / max(1, len(set(nt) | set(nf))) * 50.0
+            if score > best_score:
+                best_score = score
+                best = c
+        except Exception:
+            continue
+    if best and best_score >= 45.0:
+        ent = {"track_name": track_name, "index_code": best, "ts": now}
+        _ETF_INDEX_MAP_CACHE[fund_code] = (now, ent)
+        with _ETF_INDEX_FILE_LOCK:
+            try:
+                disk[fund_code] = ent
+                cache_file.write_text(json.dumps(disk, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+        return ent
+    return None
+
+
+def fetch_csindex_index_perf(index_code: str, days_back: int = 75) -> dict | None:
+    """从中证指数官网拉取官方日行情序列（含收盘价、涨跌幅、成交额(亿元)、成分股数）。"""
+    now = time.time()
+    ck = f"{index_code}:{days_back}"
+    if ck in _INDEX_PERF_CACHE and now - _INDEX_PERF_CACHE[ck][0] < 60.0:
+        return _INDEX_PERF_CACHE[ck][1]
+    import requests as _req
+    from datetime import timedelta
+    end_d = datetime.now()
+    start_d = end_d - timedelta(days=days_back)
+    sess = _req.Session()
+    sess.trust_env = False
+    sess.headers.update({"User-Agent": "Mozilla/5.0", "Referer": "https://www.csindex.com.cn/"})
+    r = sess.get(
+        "https://www.csindex.com.cn/csindex-home/perf/index-perf",
+        params={"indexCode": index_code, "startDate": start_d.strftime("%Y%m%d"), "endDate": end_d.strftime("%Y%m%d")},
+        timeout=8,
+    ).json()
+    raw_rows = r.get("data") or []
+    if not raw_rows:
+        return None
+    rows = sorted(raw_rows, key=lambda x: str(x.get("tradeDate") or ""))
+    closes = [float(x["close"]) for x in rows if x.get("close") is not None]
+    amounts = [float(x["tradingValue"]) * 1e8 for x in rows if x.get("tradingValue") is not None]
+    last = rows[-1]
+    today_str = datetime.now().strftime("%Y%m%d")
+    is_today_official = str(last.get("tradeDate") or "") == today_str
+    d20 = (closes[-1] / closes[-21] - 1.0) * 100.0 if len(closes) >= 21 else None
+    amt_last = amounts[-1] if amounts else 0.0
+    prev5_amts = amounts[-6:-1] if len(amounts) >= 6 else amounts[:-1]
+    vol_ratio_5 = (amt_last / (sum(prev5_amts) / len(prev5_amts))) if prev5_amts and sum(prev5_amts) > 0 else 1.0
+    prev20_amts = amounts[-21:-1] if len(amounts) >= 21 else amounts[:-1]
+    act_ratio_20 = (amt_last / (sum(prev20_amts) / len(prev20_amts))) if prev20_amts and sum(prev20_amts) > 0 else 1.0
+    out = {
+        "index_code": index_code,
+        "index_name_all": last.get("indexNameCnAll") or last.get("indexNameCn") or index_code,
+        "index_name_cn": last.get("indexNameCn") or index_code,
+        "trade_date": str(last.get("tradeDate") or ""),
+        "is_today_official": is_today_official,
+        "change_pct": float(last["changePct"]) if last.get("changePct") is not None else None,
+        "amount_yuan": amt_last,
+        "change_d20": d20,
+        "volume_ratio": vol_ratio_5,
+        "act_ratio_20": act_ratio_20,
+        "cons_number": last.get("consNumber"),
+    }
+    _INDEX_PERF_CACHE[ck] = (now, out)
+    return out
+
+
+def compute_index_crowding(amt_pctile: float, act_ratio_20: float, vol_ratio_5: float, change_d20: float) -> float:
+    """跟踪指数拥挤度(0~100)：成交额排名分位30% + 20日量能放大(2倍封顶)25% + 5日量比(0.6~2.5映射)20% + 20日涨幅透支25%。"""
+    act_s = max(0.0, min(100.0, (float(act_ratio_20 or 1.0) - 0.6) / 1.4 * 100.0))
+    vr_s = max(0.0, min(100.0, (float(vol_ratio_5 or 1.0) - 0.6) / 1.9 * 100.0))
+    tr_s = max(0.0, min(100.0, 20.0 + float(change_d20 or 0.0) * 2.5))
+    ap = max(0.0, min(100.0, float(amt_pctile or 0.0)))
+    return round(0.30 * ap + 0.25 * act_s + 0.20 * vr_s + 0.25 * tr_s, 1)
+
+
 def fetch_sentiment_and_crowding(watchlist_secids: list[str], cs_prefs: dict) -> dict:
-    """后台工作线程：计算大盘情绪温度，并按自选行情顺序逐行对齐计算所属板块拥挤度。"""
+    """后台工作线程：大盘情绪温度 + 自选逐行对齐。ETF 用真实跟踪指数官方数据，个股用所属板块数据。"""
     import stock_client
+    from concurrent.futures import ThreadPoolExecutor
+
     sp = clean_cs_prefs(cs_prefs)
     snap = stock_client.fetch_market_snapshot(10, False) or {}
     up = int(snap.get("up") or 0)
@@ -2431,100 +2628,185 @@ def fetch_sentiment_and_crowding(watchlist_secids: list[str], cs_prefs: dict) ->
     senti = compute_market_sentiment(up, down, lu, ld, avg_pct, rsi14, sp["low_threshold"])
     senti["up"], senti["down"], senti["limit_up"], senti["limit_down"] = up, down, lu, ld
 
-    hy2 = stock_client.fetch_boards("hy2", timeout=8, force=False) or []
-    gn = stock_client.fetch_boards("gn", timeout=8, force=False) or []
-    gn_clean = [b for b in gn if not any(w in str(b.get("name", "")) for w in NON_THEME_BOARD_WORDS) and (b.get("total_count") or 0) > 0]
+    # 板块池仅用于个股行与手动绑定匹配（ETF 默认走真实跟踪指数，不再用同名概念板块凑数）
     pool = []
-    for b in hy2:
-        row = dict(b)
-        row["_btype"] = "hy2"
-        pool.append(row)
-    for b in gn_clean:
-        row = dict(b)
-        row["_btype"] = "gn"
-        pool.append(row)
-    if not pool:
-        raise RuntimeError("板块列表为空，无法计算拥挤度")
+    try:
+        hy2 = stock_client.fetch_boards("hy2", timeout=8, force=False) or []
+        gn = stock_client.fetch_boards("gn", timeout=8, force=False) or []
+        gn_clean = [b for b in gn if not any(w in str(b.get("name", "")) for w in NON_THEME_BOARD_WORDS) and (b.get("total_count") or 0) > 0]
+        for b in hy2:
+            row = dict(b)
+            row["_btype"] = "hy2"
+            pool.append(row)
+        for b in gn_clean:
+            row = dict(b)
+            row["_btype"] = "gn"
+            pool.append(row)
+    except Exception:
+        pool = []
 
-    # 严格按 watchlist_secids 顺序逐只自选生成记录（不合并、不漏项、不换序）
-    items = []
-    for sid in list(watchlist_secids or []):
+    wset = list(dict.fromkeys(list(watchlist_secids or [])))
+
+    # 并发解析自选中的 ETF 跟踪指数
+    etf_idx_map: dict[str, dict] = {}
+
+    def _resolve_one(sid: str):
+        fund_code = sid.split(".", 1)[1] if "." in sid else sid
+        try:
+            meta = fetch_etf_tracking_meta(fund_code)
+            if not meta:
+                return sid, None
+            perf = fetch_csindex_index_perf(meta["index_code"])
+            if not perf:
+                return sid, None
+            return sid, perf
+        except Exception:
+            return sid, None
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        for sid, perf in ex.map(_resolve_one, wset):
+            if perf is not None:
+                etf_idx_map[sid] = perf
+
+    # 先组装原始行，并收集用到的板块 code 计算板块级拥挤度
+    raw_items = []
+    board_refs: dict[str, dict] = {}
+    pool_by_code = {str(b["code"]): b for b in pool}
+
+    for sid in wset:
         q = qs.get(sid)
         sec_name = q.name if (q and q.name) else str(sid)
         sec_price = q.price if q else None
         sec_chg = q.change_percent if q else None
+        is_fund = "ETF" in sec_name.upper() or "基金" in sec_name
+
+        # 手动绑定优先（支持输 6 位指数代码直接绑定指数）
+        ov = None
+        has_ov = sid in sp["item_board_overrides"]
+        if has_ov:
+            ov = str(sp["item_board_overrides"].get(sid) or "").strip()
+
+        idx_perf = None
         board = None
         board_label = ""
-        if sid in sp["item_board_overrides"]:
-            ov = str(sp["item_board_overrides"].get(sid) or "").strip()
-            if ov:
+        if has_ov and not ov:
+            board_label = "未绑定板块"
+        elif has_ov and ov:
+            if re.fullmatch(r"\d{6}", ov):
+                try:
+                    idx_perf = fetch_csindex_index_perf(ov)
+                except Exception:
+                    idx_perf = None
+            if idx_perf is not None:
+                board_label = f"{idx_perf['index_name_cn']}({ov})"
+            else:
                 board = match_tencent_board(ov, pool)
                 board_label = str(board["name"]) if board else f"未找到「{ov[:5]}」"
-            else:
-                board_label = "未绑定板块"
         else:
-            for c in etf_theme_candidates(sec_name):
-                board = match_tencent_board(c, pool)
-                if board:
-                    break
-            board_label = str(board["name"]) if board else "未匹配板块"
-        items.append({
-            "secid": sid, "sec_name": sec_name, "sec_price": sec_price, "sec_chg": sec_chg,
-            "board": board, "board_label": board_label,
+            # 自动模式：是 ETF 且成功识别跟踪指数 -> 用真实跟踪指数；否则用名称匹配板块
+            if is_fund and sid in etf_idx_map:
+                idx_perf = etf_idx_map[sid]
+                board_label = str(idx_perf["index_name_cn"])
+            else:
+                for c in etf_theme_candidates(sec_name):
+                    board = match_tencent_board(c, pool)
+                    if board:
+                        break
+                board_label = str(board["name"]) if board else "未匹配板块"
+
+        if board is not None:
+            board_refs[str(board["code"])] = board
+
+        raw_items.append({
+            "secid": sid, "is_extra": False, "sec_name": sec_name, "sec_price": sec_price, "sec_chg": sec_chg,
+            "idx_perf": idx_perf, "board": board, "board_label": board_label,
         })
 
     extra_items = []
     for bname in sp["custom_boards"]:
         mb = match_tencent_board(bname, pool)
-        extra_items.append({
-            "custom_label": bname, "board": mb,
-            "board_label": str(mb["name"]) if mb else f"未找到「{bname[:5]}」",
-        })
+        extra_items.append({"custom_label": bname, "board": mb, "board_label": str(mb["name"]) if mb else f"未找到「{bname[:5]}」"})
+        if mb:
+            board_refs[str(mb["code"])] = mb
 
-    # 计算所有用到的板块的拥挤度（按板块代码去重）
-    target_boards = {}
-    for it in items:
-        if it["board"] is not None:
-            target_boards[str(it["board"]["code"])] = it["board"]
-    for it in extra_items:
-        if it["board"] is not None:
-            target_boards[str(it["board"]["code"])] = it["board"]
-    crowd_by_code = {}
-    if target_boards:
-        for r in build_crowding_rows(target_boards, pool, {}, sp["crowd_threshold"]):
-            crowd_by_code[str(r["code"])] = r
+    crowd_by_board = {}
+    if board_refs:
+        for r in build_crowding_rows(board_refs, pool, {}, sp["crowd_threshold"]):
+            crowd_by_board[str(r["code"])] = r
 
-    def make_row(secid, is_extra, sec_name, sec_price, sec_chg, board, board_label, custom_label=""):
+    # 计算所有指数行的成交额分位（在监控的指数集合内部比较）
+    idx_amts = sorted(v["amount_yuan"] for v in (it["idx_perf"] for it in raw_items if it["idx_perf"] is not None) if v["amount_yuan"] > 0)
+    import bisect
+
+    def make_row_from_item(secid, is_extra, sec_name, sec_price, sec_chg, idx_perf, board, board_label, custom_label=""):
         base = {
             "secid": secid, "is_extra": is_extra, "sec_name": sec_name,
             "sec_price": sec_price, "sec_chg": sec_chg, "custom_label": custom_label,
-            "board_name": board_label,
+            "board_name": board_label, "is_index": bool(idx_perf is not None),
         }
-        if board is not None and str(board["code"]) in crowd_by_code:
-            base.update(crowd_by_code[str(board["code"])])
-            base["board_name"] = board_label
-            base["code"] = str(board["code"])
+        if idx_perf is not None:
+            amt = float(idx_perf.get("amount_yuan") or 0.0)
+            pctile = (bisect.bisect_right(idx_amts, amt) / len(idx_amts) * 100.0) if idx_amts else 50.0
+            d20 = idx_perf.get("change_d20")
+            score = compute_index_crowding(pctile, idx_perf.get("act_ratio_20"), idx_perf.get("volume_ratio"), d20 or 0.0)
+            chg_disp = idx_perf.get("change_pct") if idx_perf.get("is_today_official") else sec_chg
+            base.update({
+                "code": f"IDX_{idx_perf['index_code']}",
+                "index_code": idx_perf["index_code"],
+                "crowd": score,
+                "change_pct": chg_disp,
+                "change_d20": d20,
+                "volume_ratio": idx_perf.get("volume_ratio"),
+                "amount_yi": round(amt / 1e8, 1),
+                "turnover_rate": None,
+                "main_inflow": None,
+                "amount_yuan": amt,
+            })
+        elif board is not None and str(board["code"]) in crowd_by_board:
+            cr = crowd_by_board[str(board["code"])]
+            base.update(cr)
+            base.update({
+                "board_name": board_label,
+                "code": str(board["code"]),
+                "is_index": False,
+                "amount_yi": round(float(cr.get("amount_yuan") or 0.0) / 1e8, 1),
+            })
+        else:
+            base.update({
+                "code": f"NOBOARD_{secid}" if secid else f"NOBOARD_X_{custom_label}",
+                "crowd": None, "level": "未计算拥挤度", "color": "#8E9EB5", "note": "",
+                "change_pct": None, "turnover_rate": None, "volume_ratio": None,
+                "change_d20": None, "main_inflow": None, "amount_yuan": 0, "amount_yi": None,
+            })
             return base
-        base.update({
-            "code": f"NOBOARD_{secid}" if secid else f"NOBOARD_X_{custom_label}",
-            "crowd": None, "level": "未计算拥挤度", "color": "#8E9EB5", "note": "",
-            "change_pct": None, "turnover_rate": None, "volume_ratio": None,
-            "change_d20": None, "main_inflow": None, "amount_yuan": 0,
-        })
+
+        # 拥挤状态等级文字（指数与板块统一口径）
+        sc = base["crowd"]
+        hi_th = float(sp["crowd_threshold"])
+        if sc >= hi_th:
+            lv = "过度拥挤·防变盘"
+        elif sc >= min(75.0, hi_th - 5):
+            lv = "偏拥挤"
+        elif sc >= 60:
+            lv = "较活跃"
+        elif sc >= 40:
+            lv = "正常"
+        else:
+            lv = "冷清"
+        base["level"] = lv
         return base
 
     rows = [
-        make_row(it["secid"], False, it["sec_name"], it["sec_price"], it["sec_chg"], it["board"], it["board_label"])
-        for it in items
+        make_row_from_item(it["secid"], False, it["sec_name"], it["sec_price"], it["sec_chg"], it["idx_perf"], it["board"], it["board_label"])
+        for it in raw_items
     ]
     extra_rows = [
-        make_row("", True, f"额外监控：{it['custom_label']}", None, None, it["board"], it["board_label"], it["custom_label"])
+        make_row_from_item("", True, f"额外监控：{it['custom_label']}", None, None, None, it["board"], it["board_label"], it["custom_label"])
         for it in extra_items
     ]
     extra_rows.sort(key=lambda r: (r["crowd"] is None, -(r["crowd"] or 0.0)))
     all_rows = rows + extra_rows
 
-    # 过度拥挤提醒按板块去重（两只自选同属白酒时只报一次板块）
     seen_codes = set()
     hot_rows = []
     for r in all_rows:
@@ -2532,7 +2814,7 @@ def fetch_sentiment_and_crowding(watchlist_secids: list[str], cs_prefs: dict) ->
             seen_codes.add(r["code"])
             hot_rows.append(r)
 
-    unmapped = [it["sec_name"] for it in items if it["board"] is None]
+    unmapped = [it["sec_name"] for it in raw_items if it["idx_perf"] is None and it["board"] is None]
     return {
         "ok": True, "time": datetime.now().strftime("%H:%M:%S"),
         "senti": senti, "crowd_rows": all_rows, "hot_rows": hot_rows, "unmapped": unmapped[:8],
@@ -12251,7 +12533,7 @@ setInterval(function(){if(!document.hidden)load();},5000);
         try:
             return {
                 "ok": True, "time": datetime.now().strftime("%H:%M:%S"),
-                "build_marker": "cs_aligned_v3",
+                "build_marker": "cs_track_idx_v4",
                 "running": bool(getattr(self, "_strat_alert_running", False)),
                 "cs_data": getattr(self, "_cs_last_data", None),
                 "prefs": self._strategy_alert_prefs(),
@@ -17173,9 +17455,9 @@ setInterval(function(){if(!document.hidden)load();},5000);
         rbox.rowconfigure(0, weight=1)
         rbox.columnconfigure(0, weight=1)
 
-        ccols = ["sec_name", "sec_price", "sec_chg", "board_name", "change_pct", "crowd", "level", "turnover_rate", "volume_ratio", "change_d20", "main_inflow"]
-        cheads = ["自选名称", "现价", "自选涨幅", "所属板块", "板块涨幅", "拥挤度", "拥挤状态", "换手(板块)", "量比(板块)", "20日(板块)", "主力(板块)"]
-        cws = [134, 64, 72, 106, 72, 52, 114, 74, 68, 78, 88]
+        ccols = ["sec_name", "sec_price", "sec_chg", "board_name", "change_pct", "crowd", "level", "amount_yi", "volume_ratio", "change_d20", "turnover_rate"]
+        cheads = ["自选名称", "现价", "自选涨幅", "跟踪指数/板块", "指数/板块涨幅", "拥挤度", "拥挤状态", "成交额(亿)", "量比", "20日涨幅", "换手率(板块)"]
+        cws = [132, 62, 70, 108, 80, 52, 108, 74, 56, 72, 84]
         holder = tk.Frame(rbox, bg="#122024")
         holder.grid(row=0, column=0, sticky="nsew")
         self.cs_tree = self._pro_tree(holder, ccols, cheads, cws, selectmode="browse")
@@ -17189,8 +17471,8 @@ setInterval(function(){if(!document.hidden)load();},5000);
         tk.Label(cbasis, text="【数据口径】", font=(FONT_FAMILY, 8, "bold"), fg="#7CC4FF", bg="#1E1B24", anchor="w").pack(side="left", padx=(0, 4))
         tk.Label(
             cbasis,
-            text="行顺序与自选行情一致：「现价/自选涨幅」是这只ETF/个股自身的行情，与上方自选行情一致；「板块涨幅/换手/量比/拥挤度」是它所属板块整体的数据（板块包含几十上百只成分股，与ETF成分权重不同，所以两者涨跌幅会不一样，属正常现象）。拥挤度=成交额分位30%+换手25%+量比20%+20日涨幅25%，≥阈值易变盘。",
-            font=(FONT_FAMILY, 8), fg="#D8C8D0", bg="#1E1B24", anchor="w", justify="left", wraplength=760,
+            text="行序与自选完全一致。ETF的「跟踪指数/涨幅、成交额、20日涨幅」直接取自中证指数官网它真实跟踪的指数（盘中若官网未更新今日收盘则涨幅取ETF实时涨幅近似），不再用同名杂概念板块。拥挤度：ETF按指数成交额分位30%+20日量能放大25%+5日量比20%+20日涨幅25%；个股按所属板块换手/量比等原口径。",
+            font=(FONT_FAMILY, 8), fg="#D8C8D0", bg="#1E1B24", anchor="w", justify="left", wraplength=780,
         ).pack(side="left", fill="x", expand=True)
 
         bar = tk.Frame(rbox, bg="#122024")
@@ -17199,7 +17481,7 @@ setInterval(function(){if(!document.hidden)load();},5000);
         e_add = tk.Entry(bar, textvariable=self._cs_add_board_var, width=11, font=(FONT_FAMILY, 8), fg=UI_TEXT, bg=UI_CARD, relief="flat", highlightthickness=1, highlightbackground=UI_BORDER)
         e_add.pack(side="left", padx=(3, 3), ipady=1)
         e_add.bind("<Return>", self._bind_cs_board_to_selected)
-        self._button(bar, "绑定到选中行自选", self._bind_cs_board_to_selected, kind="secondary", small=True, height=24).pack(side="left")
+        self._button(bar, "绑定选中行(板块/指数代码)", self._bind_cs_board_to_selected, kind="secondary", small=True, height=24).pack(side="left")
         self._button(bar, "解绑该行板块", self._remove_cs_board, kind="ghost", small=True, height=24).pack(side="left", padx=(4, 0))
         self._button(bar, "加为额外板块监控", self._add_cs_board, kind="ghost", small=True, height=24).pack(side="left", padx=(4, 0))
         self._button(bar, "恢复自动匹配", self._reset_cs_boards, kind="ghost", small=True, height=24).pack(side="right")
@@ -17471,10 +17753,10 @@ setInterval(function(){if(!document.hidden)load();},5000);
                 _pct_or_dash(r.get("change_pct")),
                 f"{crowd_val:.1f}" if crowd_val is not None else "--",
                 r.get("level", "--"),
-                f"{r['turnover_rate']:.2f}%" if r.get("turnover_rate") is not None else "--",
+                f"{r['amount_yi']:.1f}" if r.get("amount_yi") is not None else "--",
                 f"{r['volume_ratio']:.2f}" if r.get("volume_ratio") is not None else "--",
                 f"{r['change_d20']:+.1f}%" if r.get("change_d20") is not None else "--",
-                _fmt_inflow(r.get("main_inflow")),
+                f"{r['turnover_rate']:.2f}%" if r.get("turnover_rate") is not None else "--",
             ), tags=(tag,))
         self._cs_iid_meta = iid_meta
 
