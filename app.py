@@ -6222,7 +6222,7 @@ class NewsApp(tk.Tk):
         self._build_quote_view(quote_view)
 
         self.notebook.select(self.stock_tab)
-        self.stock_subnotebook.select(0)
+        self.stock_subnotebook.select(4)
         self._sash_tries = 0
         self.after_idle(self._position_initial_sash)
         self.after(200, self._align_chromeless_notebooks)
@@ -8594,8 +8594,10 @@ class NewsApp(tk.Tk):
     def _select_default_view(self) -> None:
         if self.closed:
             return
+        # 默认展示「预警中心」，配合大盘指数栏收起，上班低调不显眼
         self.notebook.select(self.stock_tab)
-        self.stock_subnotebook.select(0)
+        self.stock_subnotebook.select(4)
+        self._on_tab_changed()
         self._refresh_nav_styles()
         self.after(40, self._position_initial_sash)
         self.after(120, self._align_chromeless_notebooks)
