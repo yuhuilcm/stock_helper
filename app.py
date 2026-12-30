@@ -1792,22 +1792,81 @@ SCREEN_POOLS = (
 )
 
 
-# ---------------- 策略加减仓预警（S1/S2/S3 组合 + 减仓信号） ----------------
+# ---------------- 策略加减仓预警（S1/S2/S3 组合 + 减仓信号，参数可在界面修改） ----------------
+STRATEGY_S3_UP_OPTIONS = (
+    ("sh_up", "上证指数收涨"),
+    ("sz_up", "深证成指收涨"),
+    ("both_up", "沪深同时收涨"),
+    ("either_up", "沪深任一收涨"),
+    ("none", "不要求上涨"),
+)
+STRATEGY_S3_VOL_OPTIONS = (
+    ("vs_prev", "大于前一日(环比放量)"),
+    ("ma5", "大于近5日均额"),
+    ("none", "只看成交额阈值"),
+)
+STRATEGY_S3_UP_MAP = dict(STRATEGY_S3_UP_OPTIONS)
+STRATEGY_S3_VOL_MAP = dict(STRATEGY_S3_VOL_OPTIONS)
+_STRATEGY_S3_UP_REV = {v: k for k, v in STRATEGY_S3_UP_OPTIONS}
+_STRATEGY_S3_VOL_REV = {v: k for k, v in STRATEGY_S3_VOL_OPTIONS}
+
 STRATEGY_ALERT_DEFAULTS = {
-    "add_on": True,          # 加仓预警默认开启，可按钮关闭
-    "cut_on": False,         # 减仓规则为配套参考规则，默认先不开启，点按钮手动开启
-    "muted": True,           # 默认静音（只写触发记录+软件内toast，不蜂鸣）
-    "turnover_wan": 1.4,     # 全A成交额阈值（万亿）
+    "add_on": True,
+    "cut_on": False,
+    "muted": True,
+    "turnover_wan": 1.4,
+    "s1_period": 610,
+    "s1_days": 3,
+    "s2_board": "半导体设备",
+    "s2_days": 2,
+    "s3_days": 2,
+    "s3_up_mode": "sh_up",
+    "s3_vol_mode": "vs_prev",
     "last_add_sig": "",
     "last_cut_sig": "",
 }
 
+_STRAT_KLINE_CACHE: dict[str, tuple[float, list]] = {}
+_STRAT_KLINE_LOCK = threading.Lock()
+_STRAT_BK_CACHE: dict[str, tuple[float, str, str]] = {}
+
+
+def clean_strategy_params(raw: dict | None) -> dict:
+    sp = dict(STRATEGY_ALERT_DEFAULTS)
+    if isinstance(raw, dict):
+        for k in sp:
+            if k in raw:
+                sp[k] = raw[k]
+
+    def _num(val, default, lo, hi, is_int=False):
+        try:
+            x = int(round(float(val))) if is_int else float(val)
+            if not lo <= x <= hi:
+                return default
+            return x
+        except (TypeError, ValueError):
+            return default
+
+    sp["turnover_wan"] = _num(sp["turnover_wan"], 1.4, 0.1, 30.0)
+    sp["s1_period"] = _num(sp["s1_period"], 610, 20, 1500, is_int=True)
+    sp["s1_days"] = _num(sp["s1_days"], 3, 1, 10, is_int=True)
+    sp["s2_days"] = _num(sp["s2_days"], 2, 1, 10, is_int=True)
+    sp["s3_days"] = _num(sp["s3_days"], 2, 1, 10, is_int=True)
+    q = str(sp.get("s2_board") or "").strip()[:20]
+    sp["s2_board"] = q or "半导体设备"
+    if sp.get("s3_up_mode") not in STRATEGY_S3_UP_MAP:
+        sp["s3_up_mode"] = "sh_up"
+    if sp.get("s3_vol_mode") not in STRATEGY_S3_VOL_MAP:
+        sp["s3_vol_mode"] = "vs_prev"
+    for bk in ("add_on", "cut_on", "muted"):
+        sp[bk] = bool(sp[bk])
+    sp["last_add_sig"] = str(sp.get("last_add_sig") or "")
+    sp["last_cut_sig"] = str(sp.get("last_cut_sig") or "")
+    return sp
+
 
 def compose_strategy_advice(s1, s2, s3):
-    """纯函数：按用户规则组合 S1/S2/S3（True/False/None未知）返回 (key, 建议文本, 相关ETF secids)。
-
-    None 代表数据未取到：组合配对时必须确认另一项明确为 False，避免把“数据缺失”当成“资金未转正”。
-    """
+    """纯函数：按用户规则组合 S1/S2/S3（True/False/None未知）返回 (key, 建议文本, 相关ETF secids)。"""
     if s1 is True and s2 is True and s3 is True:
         return ("s123", "S1+S2+S3 全部满足：512100、159327 两个都可加仓", ["1.512100", "0.159327"])
     if s1 is True and s2 is True and s3 is False:
@@ -1819,14 +1878,15 @@ def compose_strategy_advice(s1, s2, s3):
     return ("", "未满足 S1/S2/S3 组合条件：暂不加仓，继续观察", [])
 
 
-def compose_cut_advice(r1, r2):
-    """纯函数：减仓信号 C1（科创50连续2日收在MA610下方）/ C2（半导体设备主力连续2日净流出）。"""
+def compose_cut_advice(r1, r2, ma_period: int = 610, board_name: str = "半导体设备"):
+    """纯函数：减仓信号 C1（科创50连续2日收在均线下方）/ C2（板块主力连续2日净流出）。"""
+    ma_name = f"MA{ma_period}"
     if r1 is True and r2 is True:
-        return ("r12", "破位+资金退潮（C1+C2）：159327 建议减 1/3~1/2 并严守止损；512100 可减 1/3")
+        return ("r12", f"破位+资金退潮（C1+C2）：159327 建议减 1/3~1/2 并严守止损；512100 可减 1/3")
     if r1 is True and r2 is not True:
-        return ("r1", "C1 破位信号（科创50连续2日收在MA610下方）：159327 建议减仓 1/3 并检查止损位")
+        return ("r1", f"C1 破位信号（科创50连续2日收在{ma_name}下方）：159327 建议减仓 1/3 并检查止损位")
     if r2 is True and r1 is not True:
-        return ("r2", "C2 资金退潮信号（半导体设备主力连续2日净流出）：159327 暂停加仓，短线仓可减 1/3")
+        return ("r2", f"C2 资金退潮信号（{board_name}主力连续2日净流出）：159327 暂停加仓，短线仓可减 1/3")
     return ("", "未触发减仓信号（C1/C2 未满足）")
 
 
@@ -1835,57 +1895,87 @@ def _tx_sym_for_secid(secid: str) -> str:
     return ("sh" if mkt == "1" else "sz") + code
 
 
-def _tx_daily_kline_rows(secid: str, limit: int = 700, timeout: float = 8.0) -> list[tuple[str, float, float | None]]:
-    """拉日K返回 [(date, close, amount_yuan|None)]。
+def _is_cn_trading_time_now() -> bool:
+    now = datetime.now()
+    if now.weekday() >= 5:
+        return False
+    hm = now.hour * 60 + now.minute
+    return 9 * 60 + 25 <= hm <= 15 * 60 + 5
 
-    主源：腾讯 newfqkline（index 2 收盘，index 8 成交额万元，实测与东财完全一致；trust_env=False 绕开 Clash 海外代理节点，避免国内接口被海外节点 IP 风控）。
-    备用源：新浪日K（无历史成交额时 amount 为 None，S1 均线计算不受影响）。
-    """
+
+def _tx_daily_kline_rows(secid: str, limit: int = 700, timeout: float = 8.0) -> list[tuple[str, float, float | None]]:
+    """日K缓存 + 互斥串行 + 多次直连重试 + 新浪兜底，避免并发/瞬时抖动导致偶发异常。"""
     import requests
-    symbol = _tx_sym_for_secid(secid)
-    url = "https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get"
-    params = {"param": f"{symbol},day,,,{int(limit)},"}
-    headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"}
-    last_err = None
-    for trust_env in (False, True):
+    import time as _time
+    limit = int(limit)
+    ttl = 45.0 if _is_cn_trading_time_now() else 600.0
+    now_m = _time.monotonic()
+
+    with _STRAT_KLINE_LOCK:
+        ent = _STRAT_KLINE_CACHE.get(secid)
+        if ent and now_m - ent[0] < ttl and len(ent[1]) >= min(limit, 600):
+            return list(ent[1])
+
+        symbol = _tx_sym_for_secid(secid)
+        url = "https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get"
+        params = {"param": f"{symbol},day,,,{limit},"}
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/122.0", "Referer": "https://gu.qq.com/"}
+        last_err = None
+
+        for trust_env, delay in ((False, 0.0), (False, 0.5), (False, 0.9), (True, 0.3)):
+            if delay:
+                _time.sleep(delay)
+            try:
+                sess = requests.Session()
+                sess.trust_env = trust_env
+                r = sess.get(url, params=params, headers=headers, timeout=5.5)
+                j = r.json() or {}
+                if j.get("code") != 0:
+                    raise RuntimeError(f"code={j.get('code')}")
+                d = (j.get("data") or {}).get(symbol) or {}
+                raw = d.get("day") or d.get("qfqday") or []
+                out = []
+                for p in raw:
+                    try:
+                        amt = None
+                        if len(p) > 8 and str(p[8]) not in ("", "-", "None"):
+                            amt = float(p[8]) * 1e4
+                        c = float(p[2])
+                        if c > 0:
+                            out.append((str(p[0]), c, amt))
+                    except (ValueError, IndexError):
+                        continue
+                if out:
+                    _STRAT_KLINE_CACHE[secid] = (_time.monotonic(), list(out))
+                    return out
+            except Exception as exc:
+                last_err = exc
+                continue
+
+        # 新浪日K兜底（无历史成交额，S1 可用）
         try:
-            sess = requests.Session()
-            sess.trust_env = trust_env
-            r = sess.get(url, params=params, headers=headers, timeout=min(float(timeout), 8.0))
-            j = r.json() or {}
-            d = (j.get("data") or {}).get(symbol) or {}
-            raw = d.get("day") or d.get("qfqday") or []
+            import stock_client
+            sina = stock_client._fetch_sina_daily(secid, limit, 6.0) or []
             out = []
-            for p in raw:
+            for row in sina:
                 try:
-                    amt = None
-                    if len(p) > 8 and str(p[8]) not in ("", "-", "None"):
-                        amt = float(p[8]) * 1e4
-                    out.append((str(p[0]), float(p[2]), amt))
-                except (ValueError, IndexError):
+                    c = float(row[2])
+                    if c > 0:
+                        out.append((str(row[0]), c, None))
+                except (IndexError, ValueError):
                     continue
             if out:
                 return out
         except Exception as exc:
             last_err = exc
-            continue
-    # 新浪日K兜底
-    import stock_client
-    sina = stock_client._fetch_sina_daily(secid, int(limit), min(float(timeout), 8.0)) or []
-    out = []
-    for r in sina:
-        try:
-            out.append((str(r[0]), float(r[2]), None))
-        except (IndexError, ValueError):
-            continue
-    if out:
-        return out
-    raise RuntimeError(f"腾讯/新浪日K均未返回数据：{last_err}")
+        raise RuntimeError(f"腾讯与新浪日K均未返回：{type(last_err).__name__}")
 
 
-def calc_s1_kc50_ma610(timeout: float = 8.0) -> dict:
+def calc_s1_kc50_ma610(timeout: float = 8.0, ma_period: int = 610, consec_days: int = 3) -> dict:
     import stock_client
-    raw_rows = _tx_daily_kline_rows("1.000688", 700, timeout)
+    period = max(20, min(1500, int(ma_period)))
+    days = max(1, min(10, int(consec_days)))
+    raw_rows = _tx_daily_kline_rows("1.000688", max(period + days + 20, 700), timeout)
     clean_rows = [[d, c] for d, c, _a in raw_rows if c and c > 0]
     today_str = datetime.now().strftime("%Y-%m-%d")
     try:
@@ -1895,105 +1985,176 @@ def calc_s1_kc50_ma610(timeout: float = 8.0) -> dict:
     except Exception:
         pass
     closes = [r[1] for r in clean_rows]
-    if len(closes) < 612:
-        return {"known": False, "ok": None, "c1": None, "text": f"S1 科创50连3日收MA610上：日K数量不足（{len(closes)}根，需≥612根）"}
-    flags = []
+    if len(closes) < period + days - 1:
+        return {"known": False, "ok": None, "c1": None, "text": f"S1 科创50连{days}日收MA{period}上：日K不足（{len(closes)}根）"}
     close_flags = []
-    for idx in (len(closes) - 3, len(closes) - 2, len(closes) - 1):
-        ma = sum(closes[idx - 609:idx + 1]) / 610.0
-        above = closes[idx] > ma
-        below = closes[idx] < ma
-        flags.append(above)
-        close_flags.append((clean_rows[idx][0][5:], closes[idx], ma, above, below))
-    ok = all(flags)
-    c1 = all(x[4] for x in close_flags[-2:])
+    for idx in range(len(closes) - days, len(closes)):
+        ma = sum(closes[idx - period + 1:idx + 1]) / float(period)
+        close_flags.append((clean_rows[idx][0][5:], closes[idx], ma, closes[idx] > ma, closes[idx] < ma))
+    ok = all(x[3] for x in close_flags)
+    c1 = (len(close_flags) >= 2 and all(x[4] for x in close_flags[-2:]))
     day_str = " ".join(f"{d}{'✓' if ab else '✗'}" for d, _c, _m, ab, _b in close_flags)
     ma_last = close_flags[-1][2]
-    txt = f"S1 科创50连3日收MA610上：{'✓ 满足' if ok else '✗ 不满足'}（{day_str}，MA610≈{ma_last:.1f}）"
+    txt = f"S1 科创50连{days}日收MA{period}上：{'✓ 满足' if ok else '✗ 不满足'}（{day_str}，MA{period}≈{ma_last:.1f}）"
     return {"known": True, "ok": ok, "c1": c1, "ma_last": round(ma_last, 2), "text": txt}
 
 
-def calc_s2_semi_flow(timeout: float = 8.0) -> dict:
-    import requests
-    url = "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
-    params = {"secid": "90.BK1326", "lmt": 6, "klt": 101, "fields1": "f1,f2,f3,f7", "fields2": "f51,f52"}
-    headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com/"}
+def _resolve_bk_board(board_query: str, timeout: float = 6.0) -> tuple[str | None, str]:
+    """把板块名称或 BK 代码解析为 (东财 secid 如 90.BK1326, 板块名称)。"""
+    import re as _re
     import time as _time
-    for attempt, trust_env in enumerate((False, False, True)):
+    import requests
+    q = (board_query or "半导体设备").strip()
+    key = q.lower()
+    now_m = _time.monotonic()
+    ent = _STRAT_BK_CACHE.get(key)
+    if ent and now_m - ent[0] < 3600:
+        return ent[1], ent[2]
+    m = _re.match(r"^(?:90\.)?(BK\d{4})$", q, _re.I)
+    if m:
+        code = m.group(1).upper()
+        pair = ("90." + code, code)
+        _STRAT_BK_CACHE[key] = (now_m, pair[0], pair[1])
+        return pair
+    if q == "半导体设备":
+        pair = ("90.BK1326", "半导体设备")
+        _STRAT_BK_CACHE[key] = (now_m, pair[0], pair[1])
+        return pair
+
+    for trust_env in (False, True):
         try:
             sess = requests.Session()
             sess.trust_env = trust_env
-            r = sess.get(url, params=params, headers=headers, timeout=min(float(timeout), 6.0))
+            r = sess.get("https://searchapi.eastmoney.com/api/suggest/get", params={"input": q, "type": 14, "count": 15},
+                         headers={"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com/"}, timeout=6)
+            arr = ((r.json() or {}).get("QuotationCodeTable") or {}).get("Data") or []
+            bks = [(str(x.get("QuoteID")), str(x.get("Name") or q)) for x in arr if x.get("Classify") == "BK" and x.get("QuoteID")]
+            exact = [p for p in bks if p[1] == q] or bks
+            if exact:
+                _STRAT_BK_CACHE[key] = (now_m, exact[0][0], exact[0][1])
+                return exact[0]
+        except Exception:
+            continue
+    return None, q
+
+
+def calc_s2_semi_flow(timeout: float = 8.0, board_query: str = "半导体设备", consec_days: int = 2) -> dict:
+    import requests
+    import time as _time
+    days = max(1, min(10, int(consec_days)))
+    secid, bname = _resolve_bk_board(board_query, timeout)
+    if not secid:
+        return {"known": False, "ok": None, "c2": None, "text": f"S2 板块「{board_query}」未找到对应BK板块代码，请点修改参数检查名称"}
+
+    url = "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
+    params = {"secid": secid, "lmt": max(6, days + 3), "klt": 101, "fields1": "f1,f2,f3,f7", "fields2": "f51,f52"}
+    headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com/"}
+    for trust_env, delay in ((False, 0.0), (False, 0.4), (True, 0.3)):
+        if delay:
+            _time.sleep(delay)
+        try:
+            sess = requests.Session()
+            sess.trust_env = trust_env
+            r = sess.get(url, params=params, headers=headers, timeout=6.0)
             j = r.json() or {}
-            data = j.get("data") or {}
             flow = []
-            for line in data.get("klines") or []:
+            for line in (j.get("data") or {}).get("klines") or []:
                 p = str(line).split(",")
                 try:
                     flow.append((str(p[0]), float(p[1])))
                 except (ValueError, IndexError):
                     continue
-            if len(flow) >= 2:
-                last2 = flow[-2:]
-                ok = last2[0][1] > 0 and last2[1][1] > 0
-                c2 = last2[0][1] < 0 and last2[1][1] < 0
-                detail = " / ".join(f"{d[5:]} {v/1e8:+.2f}亿" for d, v in last2)
-                txt = f"S2 半导体设备主力连2日净流入：{'✓ 满足' if ok else '✗ 不满足'}（{detail}）"
-                return {"known": True, "ok": ok, "c2": c2, "text": txt, "flow_last2": last2}
+            if len(flow) >= max(days, 2):
+                lastn = flow[-days:]
+                ok = all(v > 0 for _d, v in lastn)
+                c2 = all(v < 0 for _d, v in flow[-2:])
+                detail = " / ".join(f"{d[5:]} {v/1e8:+.2f}亿" for d, v in (lastn if len(lastn) <= 4 else [lastn[0], lastn[-1]]))
+                txt = f"S2 {bname}主力连{days}日净流入：{'✓ 满足' if ok else '✗ 不满足'}（{detail}）"
+                return {"known": True, "ok": ok, "c2": c2, "text": txt}
         except Exception:
-            pass
-        _time.sleep(0.35)
-    return {"known": False, "ok": None, "c2": None, "text": "S2 半导体设备主力连2日净流入：资金流接口暂未响应，稍后自动补刷"}
+            continue
+    return {"known": False, "ok": None, "c2": None, "text": f"S2 {bname}主力连{days}日净流入：资金流接口暂未响应，15秒后自动补刷"}
 
 
-def calc_s3_alla_turnover(min_amt_yuan: float, timeout: float = 8.0) -> dict:
+def calc_s3_alla_turnover(min_amt_yuan: float, timeout: float = 8.0, days: int = 2, up_mode: str = "sh_up", vol_mode: str = "vs_prev") -> dict:
     import stock_client
-    sh_rows = _tx_daily_kline_rows("1.000001", 15, timeout)
-    sz_rows = _tx_daily_kline_rows("0.399001", 15, timeout)
-    sh_map = {}
-    for d, c, a in sh_rows:
-        if a is not None and a > 0:
-            sh_map[d] = [float(c), float(a)]
-    sz_map = {d: float(a) for d, _c, a in sz_rows if a is not None and a > 0}
+    days = max(1, min(10, int(days)))
+    sh_rows = _tx_daily_kline_rows("1.000001", max(20, days + 10), timeout)
+    sz_rows = _tx_daily_kline_rows("0.399001", max(20, days + 10), timeout)
+    sh_map = {d: (float(c), float(a)) for d, c, a in sh_rows if a is not None and a > 0 and c > 0}
+    sz_map = {d: (float(c), float(a)) for d, c, a in sz_rows if a is not None and a > 0 and c > 0}
     today_str = datetime.now().strftime("%Y-%m-%d")
     try:
-        q = stock_client._fetch_tencent_quotes(["1.000001"], 5).get("1.000001")
-        if q and q.price and today_str in sh_map:
-            sh_map[today_str][0] = float(q.price)
+        q = stock_client._fetch_tencent_quotes(["1.000001", "0.399001"], 5)
+        if q.get("1.000001") and q["1.000001"].price and today_str in sh_map:
+            sh_map[today_str] = (float(q["1.000001"].price), sh_map[today_str][1])
+        if q.get("0.399001") and q["0.399001"].price and today_str in sz_map:
+            sz_map[today_str] = (float(q["0.399001"].price), sz_map[today_str][1])
     except Exception:
         pass
     dates = sorted(d for d in sh_map if d in sz_map)
-    if len(dates) < 3:
-        return {"known": False, "ok": None, "text": "S3 全A成交额上涨放量连2日：成交额数据暂缺（稍后自动补刷）"}
-    used = dates[-3:]
-    day_checks = []
-    for i in (1, 2):
-        d_prev, d_cur = used[i - 1], used[i]
-        amt_prev = sh_map[d_prev][1] + sz_map[d_prev]
-        amt_cur = sh_map[d_cur][1] + sz_map[d_cur]
-        pct = (sh_map[d_cur][0] / sh_map[d_prev][0] - 1.0) * 100.0 if sh_map[d_prev][0] else 0.0
-        vol_up = amt_cur > amt_prev
-        ok = (amt_cur >= min_amt_yuan) and (pct > 0) and vol_up
-        day_checks.append((d_cur[5:], amt_cur, pct, vol_up, ok))
-    ok_all = all(x[4] for x in day_checks)
-    detail = " / ".join(f"{d} {a/1e12:.2f}万亿({p:+.2f}%,{'放量' if vu else '缩量'})" for d, a, p, vu, _o in day_checks)
+    if len(dates) < days + 6:
+        return {"known": False, "ok": None, "text": f"S3 全A成交额规则：历史成交额数据不足（{len(dates)}天），稍后补刷"}
+    bars = [(d, sh_map[d][0], sh_map[d][1], sz_map[d][0], sz_map[d][1]) for d in dates]
+    idx_list = list(range(len(bars) - days, len(bars)))
+    day_parts = []
+    ok_flags = []
+    for i in idx_list:
+        d, sh_c, sh_a, sz_c, sz_a = bars[i]
+        prev = bars[i - 1]
+        amt = sh_a + sz_a
+        sh_pct = (sh_c / prev[1] - 1.0) * 100.0
+        sz_pct = (sz_c / prev[3] - 1.0) * 100.0
+        if up_mode == "sh_up":
+            up_ok = sh_pct > 0
+        elif up_mode == "sz_up":
+            up_ok = sz_pct > 0
+        elif up_mode == "both_up":
+            up_ok = sh_pct > 0 and sz_pct > 0
+        elif up_mode == "either_up":
+            up_ok = sh_pct > 0 or sz_pct > 0
+        else:
+            up_ok = True
+        if vol_mode == "vs_prev":
+            vol_ok = amt > (prev[2] + prev[4])
+        elif vol_mode == "ma5":
+            prev5 = bars[i - 5:i]
+            avg5 = sum(x[2] + x[4] for x in prev5) / 5.0
+            vol_ok = amt > avg5
+        else:
+            vol_ok = True
+        ok = (amt >= min_amt_yuan) and up_ok and vol_ok
+        ok_flags.append(ok)
+        day_parts.append(f"{d[5:]}{'✓' if ok else '✗'}{amt/1e12:.2f}万亿(沪{sh_pct:+.1f}%深{sz_pct:+.1f}%)")
+
+    ok_all = all(ok_flags)
     th_wan = min_amt_yuan / 1e12
-    txt = f"S3 全A≥{th_wan:.2f}万亿上涨放量连2日：{'✓ 满足' if ok_all else '✗ 不满足'}（{detail}）"
+    up_short = STRATEGY_S3_UP_MAP.get(up_mode, up_mode)
+    vol_short = STRATEGY_S3_VOL_MAP.get(vol_mode, vol_mode)
+    txt = f"S3 ≥{th_wan:.2f}万亿·{up_short}·{vol_short}连{days}日：{'✓满足' if ok_all else '✗否'}（{' '.join(day_parts)}）"
     return {"known": True, "ok": ok_all, "text": txt}
 
 
-def evaluate_strategy_signals(turnover_min_yuan: float = 1.4e12, timeout: float = 8.0) -> dict:
+def evaluate_strategy_signals(turnover_min_yuan: float | None = None, timeout: float = 8.0, params: dict | None = None) -> dict:
     from concurrent.futures import ThreadPoolExecutor
-    s1 = {"known": False, "ok": None, "c1": None, "text": "S1 科创50 MA610：暂未返回，稍后补刷"}
-    s2 = {"known": False, "ok": None, "c2": None, "text": "S2 半导体设备资金流：暂未返回，稍后补刷"}
-    s3 = {"known": False, "ok": None, "text": "S3 全A成交额：暂未返回，稍后补刷"}
+    sp = clean_strategy_params(params)
+    if turnover_min_yuan is not None:
+        sp["turnover_wan"] = float(turnover_min_yuan) / 1e12
+    min_amt = float(sp["turnover_wan"]) * 1e12
+    ma_p = int(sp["s1_period"])
+    bq = str(sp["s2_board"])
+    sd = int(sp["s2_days"])
+
+    s1 = {"known": False, "ok": None, "c1": None, "text": f"S1 科创50连{sp['s1_days']}日收MA{ma_p}上：暂未返回，15秒后补刷"}
+    s2 = {"known": False, "ok": None, "c2": None, "text": f"S2 {bq}资金流：暂未返回，15秒后补刷"}
+    s3 = {"known": False, "ok": None, "text": f"S3 全A≥{sp['turnover_wan']}万亿规则：暂未返回，15秒后补刷"}
     with ThreadPoolExecutor(max_workers=3) as ex:
-        f1 = ex.submit(calc_s1_kc50_ma610, timeout)
-        f2 = ex.submit(calc_s2_semi_flow, timeout)
-        f3 = ex.submit(calc_s3_alla_turnover, turnover_min_yuan, timeout)
+        f1 = ex.submit(calc_s1_kc50_ma610, timeout, ma_p, int(sp["s1_days"]))
+        f2 = ex.submit(calc_s2_semi_flow, timeout, bq, sd)
+        f3 = ex.submit(calc_s3_alla_turnover, min_amt, timeout, int(sp["s3_days"]), sp["s3_up_mode"], sp["s3_vol_mode"])
         for key, fut in (("s1", f1), ("s2", f2), ("s3", f3)):
             try:
-                val = fut.result(timeout=timeout + 8)
+                val = fut.result(timeout=timeout + 25)
                 if key == "s1":
                     s1 = val
                 elif key == "s2":
@@ -2001,21 +2162,22 @@ def evaluate_strategy_signals(turnover_min_yuan: float = 1.4e12, timeout: float 
                 else:
                     s3 = val
             except Exception as exc:
-                reason = f"{type(exc).__name__}"
+                reason = f"{type(exc).__name__} {str(exc)[:28]}".strip()
                 if key == "s1":
-                    s1 = {"known": False, "ok": None, "c1": None, "text": f"S1 科创50连3日收MA610上：获取异常 {reason}（15秒后自动重试）"}
+                    s1 = {"known": False, "ok": None, "c1": None, "text": f"S1 科创50 MA{ma_p}：异常 {reason}（15秒后重试）"}
                 elif key == "s2":
-                    s2 = {"known": False, "ok": None, "c2": None, "text": f"S2 半导体设备主力连2日净流入：获取异常 {reason}（15秒后自动重试）"}
+                    s2 = {"known": False, "ok": None, "c2": None, "text": f"S2 {bq} 资金流：异常 {reason}（15秒后重试）"}
                 else:
-                    s3 = {"known": False, "ok": None, "text": f"S3 全A≥阈值上涨放量连2日：获取异常 {reason}（15秒后自动重试）"}
+                    s3 = {"known": False, "ok": None, "text": f"S3 全A成交额：异常 {reason}（15秒后重试）"}
     add_key, add_text, add_targets = compose_strategy_advice(s1.get("ok"), s2.get("ok"), s3.get("ok"))
-    cut_key, cut_text = compose_cut_advice(s1.get("c1"), s2.get("c2"))
+    cut_key, cut_text = compose_cut_advice(s1.get("c1"), s2.get("c2"), ma_period=ma_p, board_name=s2.get("bname") or bq)
     unknown_cnt = sum(1 for x in (s1, s2, s3) if not x.get("known"))
     return {
         "ok": True, "s1": s1, "s2": s2, "s3": s3,
         "s1_ok": s1.get("ok") is True, "s2_ok": s2.get("ok") is True, "s3_ok": s3.get("ok") is True,
         "add_key": add_key, "add_text": add_text, "add_targets": add_targets,
         "cut_key": cut_key, "cut_text": cut_text, "unknown_cnt": unknown_cnt,
+        "params_used": sp,
     }
 
 
@@ -11422,6 +11584,9 @@ setInterval(function(){if(!document.hidden)load();},5000);
                     except Exception as exc:
                         payload = {"ok": False, "message": f"板块数据获取失败：{exc}"}
                     self._send(200, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8"))
+                elif path == "/api/strategy_alerts":
+                    payload = app_ref._mobile_strategy_alerts_payload()
+                    self._send(200, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8"))
                 elif path == "/favicon.ico":
                     self._send(204, "image/x-icon", b"")
                 else:
@@ -11715,6 +11880,17 @@ setInterval(function(){if(!document.hidden)load();},5000);
                 oldest = next(iter(self._mobile_detail_cache))
                 self._mobile_detail_cache.pop(oldest, None)
         return payload
+
+    def _mobile_strategy_alerts_payload(self) -> dict:
+        try:
+            return {
+                "ok": True, "time": datetime.now().strftime("%H:%M:%S"),
+                "running": bool(getattr(self, "_strat_alert_running", False)),
+                "prefs": self._strategy_alert_prefs(),
+                "data": getattr(self, "_strat_alert_last_data", None),
+            }
+        except Exception as exc:
+            return {"ok": False, "message": str(exc)}
 
     def _mscreen_slot(self, mode: str) -> dict:
         """按模式隔离的筛选状态槽（stock / etf 各自独立，互不抢占）。"""
@@ -15666,15 +15842,8 @@ setInterval(function(){if(!document.hidden)load();},5000);
         sr1.pack(fill="x", pady=(6, 2))
         tk.Label(sr1, text="策略加减仓预警（S1/S2/S3 组合）", font=(FONT_FAMILY, 9, "bold"), fg=UI_TEXT, bg=UI_SUBTLE).pack(side="left")
         self._button(sr1, "立即检测", lambda: self._strategy_alert_tick(force=True), kind="secondary", small=True, height=25).pack(side="right")
-        tk.Label(sr1, text="万亿", font=(FONT_FAMILY, 8), fg=UI_MUTED, bg=UI_SUBTLE).pack(side="right", padx=(2, 4))
-        self._strat_turnover_entry = tk.Entry(
-            sr1, textvariable=self._strat_turnover_var, width=5, font=(MONO_FAMILY, 9),
-            fg=UI_TEXT, bg=UI_CARD, insertbackground=UI_PRIMARY, relief="flat", highlightthickness=1, highlightbackground=UI_BORDER,
-        )
-        self._strat_turnover_entry.pack(side="right", ipady=2)
-        self._strat_turnover_entry.bind("<Return>", self._on_strategy_turnover_changed)
-        self._strat_turnover_entry.bind("<FocusOut>", self._on_strategy_turnover_changed)
-        tk.Label(sr1, text="全A阈值", font=(FONT_FAMILY, 8), fg=UI_MUTED, bg=UI_SUBTLE).pack(side="right", padx=(10, 2))
+        self._strat_edit_btn = self._button(sr1, "修改参数 ▾", self._toggle_strategy_edit_panel, kind="secondary", small=True, height=25)
+        self._strat_edit_btn.pack(side="right", padx=(0, 6))
         tk.Checkbutton(
             sr1, text="静音不响铃", variable=self._strat_muted_var, command=self._on_strategy_muted_changed,
             font=(FONT_FAMILY, 8), fg="#C7D3E3", bg=UI_SUBTLE, selectcolor=UI_CARD,
@@ -15687,12 +15856,40 @@ setInterval(function(){if(!document.hidden)load();},5000);
         self._strat_add_btn.pack(side="left", padx=(0, 6))
         self._strat_cut_btn = tk.Button(sr2, text="", command=lambda: self._toggle_strategy_alert("cut"), relief="flat", bd=0, cursor="hand2", font=(FONT_FAMILY, 8, "bold"), padx=10, pady=3)
         self._strat_cut_btn.pack(side="left")
-        self._strat_status_var = tk.StringVar(value="策略预警准备就绪（默认开启 · 约60秒自动刷新）")
+        self._strat_status_var = tk.StringVar(value="策略预警准备就绪（默认开启 · 参数可改）")
         tk.Label(sr2, textvariable=self._strat_status_var, font=(FONT_FAMILY, 8), fg=UI_MUTED, bg=UI_SUBTLE).pack(side="right")
 
-        self._strat_s1_var = tk.StringVar(value="S1 科创50连3日收MA610上：计算中…")
-        self._strat_s2_var = tk.StringVar(value="S2 半导体设备主力连2日净流入：计算中…")
-        self._strat_s3_var = tk.StringVar(value="S3 全A≥1.4万亿上涨放量连2日：计算中…")
+        # 可展开参数编辑区（默认收起，不挤占日常显示空间）
+        self._strat_edit_frame = tk.Frame(scard, bg="#0F1724", padx=10, pady=5, highlightthickness=1, highlightbackground=UI_BORDER)
+        e1 = tk.Frame(self._strat_edit_frame, bg="#0F1724")
+        e1.pack(fill="x", pady=(1, 3))
+        tk.Label(e1, text="S1 科创50 MA", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#0F1724").pack(side="left")
+        tk.Entry(e1, textvariable=self._strat_s1_period_var, width=5, font=(MONO_FAMILY, 9), fg=UI_TEXT, bg=UI_CARD, relief="flat").pack(side="left", padx=(2, 4))
+        ttk.Combobox(e1, textvariable=self._strat_s1_days_var, values=tuple(str(i) for i in range(1, 11)), state="readonly", width=3, font=(FONT_FAMILY, 8)).pack(side="left")
+        tk.Label(e1, text="日收线上", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#0F1724").pack(side="left", padx=(2, 14))
+        tk.Label(e1, text="S2 板块", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#0F1724").pack(side="left")
+        tk.Entry(e1, textvariable=self._strat_s2_board_var, width=11, font=(FONT_FAMILY, 9), fg=UI_TEXT, bg=UI_CARD, relief="flat").pack(side="left", padx=(2, 4))
+        ttk.Combobox(e1, textvariable=self._strat_s2_days_var, values=tuple(str(i) for i in range(1, 11)), state="readonly", width=3, font=(FONT_FAMILY, 8)).pack(side="left")
+        tk.Label(e1, text="日净流入", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#0F1724").pack(side="left", padx=(2, 0))
+
+        e2 = tk.Frame(self._strat_edit_frame, bg="#0F1724")
+        e2.pack(fill="x", pady=(1, 3))
+        tk.Label(e2, text="S3 成交额≥", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#0F1724").pack(side="left")
+        tk.Entry(e2, textvariable=self._strat_turnover_var, width=6, font=(MONO_FAMILY, 9), fg=UI_TEXT, bg=UI_CARD, relief="flat").pack(side="left", padx=(2, 3))
+        tk.Label(e2, text="万亿  连续", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#0F1724").pack(side="left")
+        ttk.Combobox(e2, textvariable=self._strat_s3_days_var, values=tuple(str(i) for i in range(1, 11)), state="readonly", width=3, font=(FONT_FAMILY, 8)).pack(side="left", padx=(2, 3))
+        tk.Label(e2, text="日  上涨口径", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#0F1724").pack(side="left")
+        self._strat_s3_up_box = ttk.Combobox(e2, textvariable=self._strat_s3_up_var, values=[l for _k, l in STRATEGY_S3_UP_OPTIONS], state="readonly", width=14, font=(FONT_FAMILY, 8))
+        self._strat_s3_up_box.pack(side="left", padx=(2, 6))
+        tk.Label(e2, text="放量口径", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#0F1724").pack(side="left")
+        self._strat_s3_vol_box = ttk.Combobox(e2, textvariable=self._strat_s3_vol_var, values=[l for _k, l in STRATEGY_S3_VOL_OPTIONS], state="readonly", width=20, font=(FONT_FAMILY, 8))
+        self._strat_s3_vol_box.pack(side="left", padx=(2, 8))
+        self._button(e2, "恢复默认", self._reset_strategy_params_default, kind="ghost", small=True, height=24).pack(side="right")
+        self._button(e2, "保存并重算", self._save_strategy_params, kind="primary", small=True, height=24).pack(side="right", padx=(0, 5))
+
+        self._strat_s1_var = tk.StringVar(value="S1 科创50均线：计算中…")
+        self._strat_s2_var = tk.StringVar(value="S2 板块资金流：计算中…")
+        self._strat_s3_var = tk.StringVar(value="S3 全A成交额：计算中…")
         self._strat_s1_lbl = tk.Label(scard, textvariable=self._strat_s1_var, font=(FONT_FAMILY, 8), fg="#C7D3E3", bg=UI_SUBTLE, anchor="w", padx=10)
         self._strat_s2_lbl = tk.Label(scard, textvariable=self._strat_s2_var, font=(FONT_FAMILY, 8), fg="#C7D3E3", bg=UI_SUBTLE, anchor="w", padx=10)
         self._strat_s3_lbl = tk.Label(scard, textvariable=self._strat_s3_var, font=(FONT_FAMILY, 8), fg="#C7D3E3", bg=UI_SUBTLE, anchor="w", padx=10)
@@ -15706,7 +15903,7 @@ setInterval(function(){if(!document.hidden)load();},5000);
         self._strat_cut_lbl = tk.Label(scard, textvariable=self._strat_cut_advice_var, font=(FONT_FAMILY, 8, "bold"), fg="#C7D3E3", bg=UI_SUBTLE, anchor="w", padx=10)
         self._strat_cut_lbl.pack(fill="x", pady=(0, 6))
         self._render_strategy_alert_controls()
-        self.after(2500, lambda: self._strategy_alert_tick(force=False))
+        self.after(2000, lambda: self._strategy_alert_tick(force=False))
 
         form = tk.Frame(parent, bg=UI_SUBTLE, highlightthickness=1, highlightbackground=UI_BORDER, bd=0)
         form.pack(fill="x", padx=10, pady=(8, 5))
@@ -16069,20 +16266,27 @@ setInterval(function(){if(!document.hidden)load();},5000);
     # ---------- 策略加减仓预警控制与执行（后台拉数，主线程只刷新标签与记录） ----------
     def _init_strategy_alert_ui_state(self) -> None:
         sp = self._strategy_alert_prefs()
-        self._strat_turnover_var = tk.StringVar(value=f"{float(sp.get('turnover_wan', 1.4)):.2f}".rstrip("0").rstrip("."))
+        self._strat_turnover_var = tk.StringVar(value=f"{float(sp['turnover_wan']):g}")
+        self._strat_s1_period_var = tk.StringVar(value=str(sp["s1_period"]))
+        self._strat_s1_days_var = tk.StringVar(value=str(sp["s1_days"]))
+        self._strat_s2_board_var = tk.StringVar(value=str(sp["s2_board"]))
+        self._strat_s2_days_var = tk.StringVar(value=str(sp["s2_days"]))
+        self._strat_s3_days_var = tk.StringVar(value=str(sp["s3_days"]))
+        self._strat_s3_up_var = tk.StringVar(value=STRATEGY_S3_UP_MAP[sp["s3_up_mode"]])
+        self._strat_s3_vol_var = tk.StringVar(value=STRATEGY_S3_VOL_MAP[sp["s3_vol_mode"]])
         self._strat_muted_var = tk.BooleanVar(value=bool(sp.get("muted", True)))
         self._strat_alert_running = False
         self._strat_alert_last_mono = 0.0
         self._strat_alert_last_data = None
         self._strat_alert_result_box = None
+        self._strat_edit_open = False
+        self._strat_alert_fast_retry = False
         self.after(800, self._strategy_alert_collect_loop)
 
     def _strategy_alert_prefs(self) -> dict:
         prefs = self._load_ui_prefs() if hasattr(self, "_load_ui_prefs") else {}
         saved = prefs.get("strategy_alerts") if isinstance(prefs.get("strategy_alerts"), dict) else {}
-        merged = dict(STRATEGY_ALERT_DEFAULTS)
-        merged.update({k: v for k, v in saved.items() if k in STRATEGY_ALERT_DEFAULTS})
-        return merged
+        return clean_strategy_params(saved)
 
     def _save_strategy_alert_prefs(self, sp: dict) -> None:
         prefs = self._load_ui_prefs() if hasattr(self, "_load_ui_prefs") else {}
@@ -16126,20 +16330,69 @@ setInterval(function(){if(!document.hidden)load();},5000);
         self._save_strategy_alert_prefs(sp)
 
     def _on_strategy_turnover_changed(self, _event=None):
+        return self._save_strategy_params()
+
+    def _toggle_strategy_edit_panel(self) -> None:
+        if not hasattr(self, "_strat_edit_frame"):
+            return
+        self._strat_edit_open = not self._strat_edit_open
+        if self._strat_edit_open:
+            for lbl in (self._strat_s1_lbl, self._strat_s2_lbl, self._strat_s3_lbl):
+                lbl.pack_forget()
+            self._strat_edit_frame.pack(fill="x", padx=10, pady=(2, 5))
+            for lbl in (self._strat_s1_lbl, self._strat_s2_lbl, self._strat_s3_lbl):
+                lbl.pack(fill="x", pady=(0, 1))
+            self._strat_edit_btn.configure(text="收起参数 ▴")
+        else:
+            self._strat_edit_frame.pack_forget()
+            self._strat_edit_btn.configure(text="修改参数 ▾")
+
+    def _save_strategy_params(self, _event=None):
         try:
-            v = float(str(self._strat_turnover_var.get()).strip())
-            if not 0.5 <= v <= 20.0:
+            raw = self._strategy_alert_prefs()
+            tw = float(str(self._strat_turnover_var.get()).strip())
+            p1 = int(round(float(str(self._strat_s1_period_var.get()).strip())))
+            d1 = int(round(float(str(self._strat_s1_days_var.get()).strip())))
+            d2 = int(round(float(str(self._strat_s2_days_var.get()).strip())))
+            d3 = int(round(float(str(self._strat_s3_days_var.get()).strip())))
+            if not 0.1 <= tw <= 30.0 or not 20 <= p1 <= 1500 or not (1 <= d1 <= 10 and 1 <= d2 <= 10 and 1 <= d3 <= 10):
                 raise ValueError
         except (ValueError, tk.TclError):
-            sp = self._strategy_alert_prefs()
-            self._strat_turnover_var.set(str(sp.get("turnover_wan", 1.4)))
+            self._toast("参数超出范围：成交额0.1~30万亿，均线20~1500，天数1~10")
             return "break"
-        sp = self._strategy_alert_prefs()
-        if abs(float(sp.get("turnover_wan", 1.4)) - v) > 1e-6:
-            sp["turnover_wan"] = v
-            self._save_strategy_alert_prefs(sp)
-            self._strategy_alert_tick(force=True)
+        up_key = _STRATEGY_S3_UP_REV.get(self._strat_s3_up_var.get(), "sh_up")
+        vol_key = _STRATEGY_S3_VOL_REV.get(self._strat_s3_vol_var.get(), "vs_prev")
+        raw.update({
+            "turnover_wan": tw, "s1_period": p1, "s1_days": d1,
+            "s2_board": self._strat_s2_board_var.get().strip() or "半导体设备", "s2_days": d2,
+            "s3_days": d3, "s3_up_mode": up_key, "s3_vol_mode": vol_key,
+        })
+        sp = clean_strategy_params(raw)
+        self._save_strategy_alert_prefs(sp)
+        # 同步输入框为标准值
+        self._strat_turnover_var.set(f"{float(sp['turnover_wan']):g}")
+        self._strat_s1_period_var.set(str(sp["s1_period"]))
+        self._strat_s1_days_var.set(str(sp["s1_days"]))
+        self._strat_s2_days_var.set(str(sp["s2_days"]))
+        self._strat_s3_days_var.set(str(sp["s3_days"]))
+        self._strat_s2_board_var.set(sp["s2_board"])
+        if hasattr(self, "_strat_status_var"):
+            self._strat_status_var.set("参数已保存，正在按新参数计算…")
+        self._toast("策略参数已保存，立即按新参数重算")
+        self._strategy_alert_tick(force=True)
         return "break"
+
+    def _reset_strategy_params_default(self) -> None:
+        d = STRATEGY_ALERT_DEFAULTS
+        self._strat_turnover_var.set(f"{d['turnover_wan']:g}")
+        self._strat_s1_period_var.set(str(d["s1_period"]))
+        self._strat_s1_days_var.set(str(d["s1_days"]))
+        self._strat_s2_board_var.set(d["s2_board"])
+        self._strat_s2_days_var.set(str(d["s2_days"]))
+        self._strat_s3_days_var.set(str(d["s3_days"]))
+        self._strat_s3_up_var.set(STRATEGY_S3_UP_MAP[d["s3_up_mode"]])
+        self._strat_s3_vol_var.set(STRATEGY_S3_VOL_MAP[d["s3_vol_mode"]])
+        return self._save_strategy_params()
 
     def _strategy_alert_collect_loop(self) -> None:
         if getattr(self, "closed", False):
@@ -16174,20 +16427,14 @@ setInterval(function(){if(!document.hidden)load();},5000);
             return
         self._strat_alert_last_mono = now
         self._strat_alert_running = True
-        try:
-            tw = float(str(self._strat_turnover_var.get()).strip()) if hasattr(self, "_strat_turnover_var") else float(sp.get("turnover_wan", 1.4))
-            if not 0.5 <= tw <= 20.0:
-                tw = float(sp.get("turnover_wan", 1.4))
-        except (ValueError, tk.TclError):
-            tw = 1.4
         if hasattr(self, "_strat_status_var"):
-            self._strat_status_var.set(f"正在拉取科创50均线 / 半导体设备资金流 / 全A成交额…")
+            self._strat_status_var.set("正在按当前参数计算 S1均线 / S2资金流 / S3成交额…")
 
         def worker():
             try:
-                res = evaluate_strategy_signals(turnover_min_yuan=tw * 1e8, timeout=8.0)
+                res = evaluate_strategy_signals(params=sp, timeout=8.0)
             except Exception as exc:
-                res = {"ok": False, "error": str(exc)}
+                res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             try:
                 self._strat_alert_result_box = (res, sp)
             finally:
