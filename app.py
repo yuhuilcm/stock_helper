@@ -2189,7 +2189,8 @@ CS_DEFAULTS = {
     "low_threshold": 20.0,      # 情绪值 <= 该值视为冰点（默认20）
     "crowd_threshold": 85.0,    # 拥挤度 >= 该值视为过度拥挤（默认85）
     "custom_boards": [],        # 手动添加的监控板块名称
-    "excluded_boards": [],      # 用户手动移除掉的自动匹配板块 code
+    "excluded_boards": [],      # 兼容保留字段
+    "item_board_overrides": {}, # 指定某个自选 secid 绑定哪个板块名（"" 表示手动解绑）
     "last_senti_date": "",
     "last_senti_level": 0,
     "crowd_sig_date": "",
@@ -2230,6 +2231,11 @@ def clean_cs_prefs(raw: dict | None) -> dict:
     except (TypeError, ValueError):
         sp["last_senti_level"] = 0
     sp["crowd_sig_date"] = str(sp.get("crowd_sig_date") or "")
+    raw_ov = sp.get("item_board_overrides")
+    if isinstance(raw_ov, dict):
+        sp["item_board_overrides"] = {str(k): str(v)[:40] for k, v in raw_ov.items() if str(k).strip() and len(str(k)) < 24}
+    else:
+        sp["item_board_overrides"] = {}
     return sp
 
 
@@ -2396,7 +2402,7 @@ def build_crowding_rows(target_boards: dict[str, dict], all_boards: list[dict], 
 
 
 def fetch_sentiment_and_crowding(watchlist_secids: list[str], cs_prefs: dict) -> dict:
-    """后台工作线程调用：拉全市场快照、指数报价、板块列表计算情绪值与板块拥挤度。"""
+    """后台工作线程：计算大盘情绪温度，并按自选行情顺序逐行对齐计算所属板块拥挤度。"""
     import stock_client
     sp = clean_cs_prefs(cs_prefs)
     snap = stock_client.fetch_market_snapshot(10, False) or {}
@@ -2440,48 +2446,97 @@ def fetch_sentiment_and_crowding(watchlist_secids: list[str], cs_prefs: dict) ->
     if not pool:
         raise RuntimeError("板块列表为空，无法计算拥挤度")
 
-    target_boards: dict[str, dict] = {}
-    board_watch_map: dict[str, str] = {}
-    unmapped = []
-
-    def add_watch_to_board(b, label):
-        code = str(b["code"])
-        target_boards[code] = b
-        prev = board_watch_map.get(code, "")
-        if label and label not in prev:
-            board_watch_map[code] = (prev + "、" + label) if prev else label
-
+    # 严格按 watchlist_secids 顺序逐只自选生成记录（不合并、不漏项、不换序）
+    items = []
     for sid in list(watchlist_secids or []):
         q = qs.get(sid)
-        nm = q.name if q and q.name else str(sid)
-        label = nm[:8]
-        cands = etf_theme_candidates(nm)
-        matched = None
-        for c in cands:
-            matched = match_tencent_board(c, pool)
-            if matched:
-                break
-        if matched:
-            add_watch_to_board(matched, label)
+        sec_name = q.name if (q and q.name) else str(sid)
+        sec_price = q.price if q else None
+        sec_chg = q.change_percent if q else None
+        board = None
+        board_label = ""
+        if sid in sp["item_board_overrides"]:
+            ov = str(sp["item_board_overrides"].get(sid) or "").strip()
+            if ov:
+                board = match_tencent_board(ov, pool)
+                board_label = str(board["name"]) if board else f"未找到「{ov[:5]}」"
+            else:
+                board_label = "未绑定板块"
         else:
-            unmapped.append(nm)
+            for c in etf_theme_candidates(sec_name):
+                board = match_tencent_board(c, pool)
+                if board:
+                    break
+            board_label = str(board["name"]) if board else "未匹配板块"
+        items.append({
+            "secid": sid, "sec_name": sec_name, "sec_price": sec_price, "sec_chg": sec_chg,
+            "board": board, "board_label": board_label,
+        })
 
+    extra_items = []
     for bname in sp["custom_boards"]:
         mb = match_tencent_board(bname, pool)
-        if mb:
-            add_watch_to_board(mb, f"手动:{mb['name'][:6]}")
-        else:
-            unmapped.append(f"自定义「{bname}」未匹配")
+        extra_items.append({
+            "custom_label": bname, "board": mb,
+            "board_label": str(mb["name"]) if mb else f"未找到「{bname[:5]}」",
+        })
 
-    for ex_code in sp["excluded_boards"]:
-        target_boards.pop(ex_code, None)
+    # 计算所有用到的板块的拥挤度（按板块代码去重）
+    target_boards = {}
+    for it in items:
+        if it["board"] is not None:
+            target_boards[str(it["board"]["code"])] = it["board"]
+    for it in extra_items:
+        if it["board"] is not None:
+            target_boards[str(it["board"]["code"])] = it["board"]
+    crowd_by_code = {}
+    if target_boards:
+        for r in build_crowding_rows(target_boards, pool, {}, sp["crowd_threshold"]):
+            crowd_by_code[str(r["code"])] = r
 
-    rows = build_crowding_rows(target_boards, pool, board_watch_map, sp["crowd_threshold"])
-    hot_rows = [r for r in rows if r["crowd"] >= sp["crowd_threshold"]]
+    def make_row(secid, is_extra, sec_name, sec_price, sec_chg, board, board_label, custom_label=""):
+        base = {
+            "secid": secid, "is_extra": is_extra, "sec_name": sec_name,
+            "sec_price": sec_price, "sec_chg": sec_chg, "custom_label": custom_label,
+            "board_name": board_label,
+        }
+        if board is not None and str(board["code"]) in crowd_by_code:
+            base.update(crowd_by_code[str(board["code"])])
+            base["board_name"] = board_label
+            base["code"] = str(board["code"])
+            return base
+        base.update({
+            "code": f"NOBOARD_{secid}" if secid else f"NOBOARD_X_{custom_label}",
+            "crowd": None, "level": "未计算拥挤度", "color": "#8E9EB5", "note": "",
+            "change_pct": None, "turnover_rate": None, "volume_ratio": None,
+            "change_d20": None, "main_inflow": None, "amount_yuan": 0,
+        })
+        return base
+
+    rows = [
+        make_row(it["secid"], False, it["sec_name"], it["sec_price"], it["sec_chg"], it["board"], it["board_label"])
+        for it in items
+    ]
+    extra_rows = [
+        make_row("", True, f"额外监控：{it['custom_label']}", None, None, it["board"], it["board_label"], it["custom_label"])
+        for it in extra_items
+    ]
+    extra_rows.sort(key=lambda r: (r["crowd"] is None, -(r["crowd"] or 0.0)))
+    all_rows = rows + extra_rows
+
+    # 过度拥挤提醒按板块去重（两只自选同属白酒时只报一次板块）
+    seen_codes = set()
+    hot_rows = []
+    for r in all_rows:
+        if r["crowd"] is not None and r["crowd"] >= sp["crowd_threshold"] and r["code"] not in seen_codes:
+            seen_codes.add(r["code"])
+            hot_rows.append(r)
+
+    unmapped = [it["sec_name"] for it in items if it["board"] is None]
     return {
         "ok": True, "time": datetime.now().strftime("%H:%M:%S"),
-        "senti": senti, "crowd_rows": rows, "hot_rows": hot_rows, "unmapped": unmapped[:8],
-        "monitored_count": len(rows), "prefs": sp,
+        "senti": senti, "crowd_rows": all_rows, "hot_rows": hot_rows, "unmapped": unmapped[:8],
+        "monitored_count": sum(1 for r in all_rows if r["crowd"] is not None), "prefs": sp,
     }
 
 
@@ -12196,7 +12251,7 @@ setInterval(function(){if(!document.hidden)load();},5000);
         try:
             return {
                 "ok": True, "time": datetime.now().strftime("%H:%M:%S"),
-                "build_marker": "cs_gauge_v2",
+                "build_marker": "cs_aligned_v3",
                 "running": bool(getattr(self, "_strat_alert_running", False)),
                 "cs_data": getattr(self, "_cs_last_data", None),
                 "prefs": self._strategy_alert_prefs(),
@@ -17118,9 +17173,9 @@ setInterval(function(){if(!document.hidden)load();},5000);
         rbox.rowconfigure(0, weight=1)
         rbox.columnconfigure(0, weight=1)
 
-        ccols = ["name", "watch", "crowd", "level", "change_pct", "turnover_rate", "volume_ratio", "change_d20", "main_inflow"]
-        cheads = ["监控板块", "对应自选", "拥挤度", "拥挤状态", "今日涨幅", "换手率", "量比", "20日涨幅", "主力净流入"]
-        cws = [82, 92, 50, 112, 60, 54, 46, 64, 82]
+        ccols = ["sec_name", "sec_price", "sec_chg", "board_name", "change_pct", "crowd", "level", "turnover_rate", "volume_ratio", "change_d20", "main_inflow"]
+        cheads = ["自选名称", "现价", "自选涨幅", "所属板块", "板块涨幅", "拥挤度", "拥挤状态", "换手(板块)", "量比(板块)", "20日(板块)", "主力(板块)"]
+        cws = [134, 64, 72, 106, 72, 52, 114, 74, 68, 78, 88]
         holder = tk.Frame(rbox, bg="#122024")
         holder.grid(row=0, column=0, sticky="nsew")
         self.cs_tree = self._pro_tree(holder, ccols, cheads, cws, selectmode="browse")
@@ -17128,26 +17183,26 @@ setInterval(function(){if(!document.hidden)load();},5000);
         self.cs_tree.tag_configure("crowd_warm", foreground="#F5B544")
         self.cs_tree.tag_configure("crowd_calm", foreground="#D5E0F0")
 
-        # 拥挤度判断依据说明条（放在表格下方，直观对照每一列）
+        # 拥挤度判断依据说明条
         cbasis = tk.Frame(rbox, bg="#1E1B24", highlightthickness=1, highlightbackground="#4A3045", padx=8, pady=4)
         cbasis.grid(row=2, column=0, sticky="ew", pady=(4, 0))
-        tk.Label(cbasis, text="【拥挤度判断依据】", font=(FONT_FAMILY, 8, "bold"), fg="#FF9AA8", bg="#1E1B24", anchor="w").pack(side="left", padx=(0, 6))
+        tk.Label(cbasis, text="【数据口径】", font=(FONT_FAMILY, 8, "bold"), fg="#7CC4FF", bg="#1E1B24", anchor="w").pack(side="left", padx=(0, 4))
         tk.Label(
             cbasis,
-            text="拥挤度(0~100)=成交额排名分位30%(钱越扎堆越高) + 换手率25%(8%封顶) + 量比20%(相对平时放量) + 20日涨幅25%(短线涨太多透支)。分数≥阈值(默认85)即「过度拥挤」——买的人多到拥挤不堪，容易分歧变盘；若同时主力净流出或当天下跌，标「变盘风险」。",
-            font=(FONT_FAMILY, 8), fg="#D8C8D0", bg="#1E1B24", anchor="w", justify="left", wraplength=680,
+            text="行顺序与自选行情一致：「现价/自选涨幅」是这只ETF/个股自身的行情，与上方自选行情一致；「板块涨幅/换手/量比/拥挤度」是它所属板块整体的数据（板块包含几十上百只成分股，与ETF成分权重不同，所以两者涨跌幅会不一样，属正常现象）。拥挤度=成交额分位30%+换手25%+量比20%+20日涨幅25%，≥阈值易变盘。",
+            font=(FONT_FAMILY, 8), fg="#D8C8D0", bg="#1E1B24", anchor="w", justify="left", wraplength=760,
         ).pack(side="left", fill="x", expand=True)
 
         bar = tk.Frame(rbox, bg="#122024")
         bar.grid(row=3, column=0, sticky="ew", pady=(4, 2))
-        tk.Label(bar, text="手动加板块监控:", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#122024").pack(side="left")
-        e_add = tk.Entry(bar, textvariable=self._cs_add_board_var, width=14, font=(FONT_FAMILY, 8), fg=UI_TEXT, bg=UI_CARD, relief="flat", highlightthickness=1, highlightbackground=UI_BORDER)
-        e_add.pack(side="left", padx=(4, 4), ipady=1)
-        e_add.bind("<Return>", self._add_cs_board)
-        self._button(bar, "添加", self._add_cs_board, kind="secondary", small=True, height=24).pack(side="left")
-        self._button(bar, "移除选中板块", self._remove_cs_board, kind="ghost", small=True, height=24).pack(side="left", padx=(6, 0))
-        self._button(bar, "重置为自选映射", self._reset_cs_boards, kind="ghost", small=True, height=24).pack(side="right")
-        tk.Label(bar, text="（宽基ETF无单一行业，未自动归类的列在下方）", font=(FONT_FAMILY, 8), fg=UI_MUTED, bg="#122024").pack(side="left", padx=(8, 0))
+        tk.Label(bar, text="板块绑定:", font=(FONT_FAMILY, 8), fg="#C7D3E3", bg="#122024").pack(side="left")
+        e_add = tk.Entry(bar, textvariable=self._cs_add_board_var, width=11, font=(FONT_FAMILY, 8), fg=UI_TEXT, bg=UI_CARD, relief="flat", highlightthickness=1, highlightbackground=UI_BORDER)
+        e_add.pack(side="left", padx=(3, 3), ipady=1)
+        e_add.bind("<Return>", self._bind_cs_board_to_selected)
+        self._button(bar, "绑定到选中行自选", self._bind_cs_board_to_selected, kind="secondary", small=True, height=24).pack(side="left")
+        self._button(bar, "解绑该行板块", self._remove_cs_board, kind="ghost", small=True, height=24).pack(side="left", padx=(4, 0))
+        self._button(bar, "加为额外板块监控", self._add_cs_board, kind="ghost", small=True, height=24).pack(side="left", padx=(4, 0))
+        self._button(bar, "恢复自动匹配", self._reset_cs_boards, kind="ghost", small=True, height=24).pack(side="right")
 
         self._cs_unmapped_var = tk.StringVar(value="")
         tk.Label(body, textvariable=self._cs_unmapped_var, font=(FONT_FAMILY, 8), fg=UI_MUTED, bg="#122024", anchor="w", padx=10).pack(fill="x", pady=(0, 4))
@@ -17267,38 +17322,66 @@ setInterval(function(){if(!document.hidden)load();},5000);
     def _add_cs_board(self, _event=None):
         name = self._cs_add_board_var.get().strip()
         if not name:
-            self._toast("请输入板块名称，例如 半导体、白酒、创新药")
+            self._toast("请在框内输入板块名称，例如 半导体、白酒、创新药")
             return "break"
         sp = self._cs_prefs()
         if name not in sp["custom_boards"]:
             sp["custom_boards"].append(name)
         self._save_cs_prefs(sp)
         self._cs_add_board_var.set("")
+        self._toast(f"已添加额外监控板块「{name}」（显示在自选行下方）")
+        self._cs_tick(force=True)
+        return "break"
+
+    def _bind_cs_board_to_selected(self, _event=None):
+        sel = self.cs_tree.selection()
+        if not sel:
+            self._toast("请先点击选中表格里的一行自选，再输入板块名绑定")
+            return "break"
+        name = self._cs_add_board_var.get().strip()
+        if not name:
+            self._toast("请先在右侧输入框输入板块名称，例如 中证1000 或 半导体")
+            return "break"
+        meta = getattr(self, "_cs_iid_meta", {}).get(sel[0], {})
+        secid = meta.get("secid") or ""
+        if not secid:
+            self._toast("选中的是额外监控板块，只有自选行才支持绑定到具体标的")
+            return "break"
+        sp = self._cs_prefs()
+        sp["item_board_overrides"][secid] = name
+        self._save_cs_prefs(sp)
+        self._cs_add_board_var.set("")
+        self._toast(f"已将该行自选的所属板块指定为「{name}」，正在重算…")
         self._cs_tick(force=True)
         return "break"
 
     def _remove_cs_board(self) -> None:
+        """解绑当前选中行（自选行解绑所属板块但仍保留该行显示；额外板块则移除）。"""
         sel = self.cs_tree.selection()
         if not sel:
-            self._toast("请先在拥挤度表里选中要移除的板块")
+            self._toast("请先选中要解绑或移除的一行")
             return
-        bcode = sel[0].split("|", 1)[0] if "|" in sel[0] else sel[0]
-        # 用 iid 映射回 code
-        row_code = getattr(self, "_cs_iid_code", {}).get(sel[0], bcode)
+        meta = getattr(self, "_cs_iid_meta", {}).get(sel[0], {})
+        secid = meta.get("secid") or ""
         sp = self._cs_prefs()
-        sp["excluded_boards"] = list(dict.fromkeys(list(sp["excluded_boards"]) + [row_code]))
-        # 手动添加的板块按名字保存，移除时也按行板块名移除 custom_boards
-        row_name = self.cs_tree.item(sel[0], "values")[0]
-        sp["custom_boards"] = [x for x in sp["custom_boards"] if x != row_name and clean_board_short(x) != clean_board_short(str(row_name))]
-        self._save_cs_prefs(sp)
+        if secid and not meta.get("is_extra"):
+            sp["item_board_overrides"][secid] = ""
+            self._save_cs_prefs(sp)
+            self._toast("已解绑该行的所属板块（该行自选仍保留在表中显示）")
+        else:
+            label = meta.get("custom_label") or ""
+            sp["custom_boards"] = [x for x in sp["custom_boards"] if x != label]
+            self._save_cs_prefs(sp)
+            self._toast("已移除该额外监控板块")
         self._cs_tick(force=True)
 
     def _reset_cs_boards(self) -> None:
         sp = self._cs_prefs()
         sp["custom_boards"] = []
         sp["excluded_boards"] = []
+        sp["item_board_overrides"] = {}
         self._save_cs_prefs(sp)
-        self._toast("已重置为仅按当前自选自动映射板块")
+        self._toast("已恢复全部自选按名称自动匹配所属板块")
         self._cs_tick(force=True)
 
     def _cs_tick(self, force: bool = False) -> None:
@@ -17351,27 +17434,54 @@ setInterval(function(){if(!document.hidden)load();},5000);
         self._cs_band_lbl.configure(fg=s["color"])
         self._cs_breadth_var.set(f"上涨 {s['up']} / 下跌 {s['down']} 家 · 涨停 {s['limit_up']} / 跌停 {s['limit_down']}")
         self._cs_idx_var.set(f"四大指数均幅 {s['avg_pct']:+.2f}% · 上证RSI14 {s.get('rsi14', 50):.1f}")
-
         self._cs_score_value = float(s["score"])
         self._draw_cs_gauge()
+
         tree = self.cs_tree
         for iid in tree.get_children():
             tree.delete(iid)
-        iid_code = {}
+        iid_meta = {}
+
+        def _fmt_px(p):
+            if p is None:
+                return "--"
+            return f"{p:.3f}" if float(p) < 10 else f"{p:.2f}"
+
+        def _pct_or_dash(v):
+            return format_percent(v) if v is not None else "--"
+
         for idx, r in enumerate(res.get("crowd_rows") or []):
             iid = f"cs{idx}"
-            iid_code[iid] = r["code"]
-            tag = "crowd_hot" if "过度拥挤" in r["level"] else ("crowd_warm" if r["level"] == "偏拥挤" else "crowd_calm")
+            iid_meta[iid] = {
+                "secid": r.get("secid", ""), "is_extra": bool(r.get("is_extra")),
+                "custom_label": r.get("custom_label", ""),
+            }
+            crowd_val = r.get("crowd")
+            if "过度拥挤" in str(r.get("level") or ""):
+                tag = "crowd_hot"
+            elif r.get("level") == "偏拥挤":
+                tag = "crowd_warm"
+            else:
+                tag = "crowd_calm"
             tree.insert("", "end", iid=iid, values=(
-                r["name"], r["watch"], f"{r['crowd']:.1f}", r["level"],
-                format_percent(r["change_pct"]), f"{r['turnover_rate']:.2f}%", f"{r['volume_ratio']:.2f}", f"{r['change_d20']:+.1f}%", _fmt_inflow(r["main_inflow"]),
+                r.get("sec_name", "--"),
+                format_price(r.get("sec_price")) if r.get("sec_price") is not None else "--",
+                _pct_or_dash(r.get("sec_chg")),
+                r.get("board_name", "--"),
+                _pct_or_dash(r.get("change_pct")),
+                f"{crowd_val:.1f}" if crowd_val is not None else "--",
+                r.get("level", "--"),
+                f"{r['turnover_rate']:.2f}%" if r.get("turnover_rate") is not None else "--",
+                f"{r['volume_ratio']:.2f}" if r.get("volume_ratio") is not None else "--",
+                f"{r['change_d20']:+.1f}%" if r.get("change_d20") is not None else "--",
+                _fmt_inflow(r.get("main_inflow")),
             ), tags=(tag,))
-        self._cs_iid_code = iid_code
+        self._cs_iid_meta = iid_meta
 
         hot_n = len(res.get("hot_rows") or [])
-        self._cs_status_var.set(f"更新 {res['time']} · 监控 {res.get('monitored_count', 0)} 个板块 · {hot_n} 个过度拥挤")
+        self._cs_status_var.set(f"更新 {res['time']} · 自选 {sum(1 for r in res.get('crowd_rows', []) if not r.get('is_extra'))} 行 · {hot_n} 个板块过度拥挤")
         unm = res.get("unmapped") or []
-        self._cs_unmapped_var.set(("未自动归入板块的自选/项：" + "、".join(unm[:5]) + "（可在上方手动加对应板块）") if unm else "")
+        self._cs_unmapped_var.set(("未匹配到所属板块的自选（可点选该行后输入板块名绑定）：" + "、".join(unm[:5])) if unm else "")
 
         sp = self._cs_prefs()
         today = datetime.now().strftime("%Y-%m-%d")
@@ -17380,7 +17490,6 @@ setInterval(function(){if(!document.hidden)load();},5000);
         history_added = False
         changed = False
 
-        # 1. 大盘情绪冰点预警
         lv = int(s.get("level") or 0)
         if sp["senti_on"] and lv > 0:
             if sp.get("last_senti_date") != today:
@@ -17398,18 +17507,22 @@ setInterval(function(){if(!document.hidden)load();},5000);
                 if not sp.get("muted", True) and self.alert_sound_var.get():
                     play_sound = True
 
-        # 2. 板块过度拥挤变盘预警（新进入过度拥挤的板块合并为一条提醒）
         if sp["crowd_on"]:
             if sp.get("crowd_sig_date") != today:
                 sp["crowd_sig_date"] = today
                 sp["crowd_codes"] = []
                 changed = True
             known_codes = set(sp.get("crowd_codes") or [])
-            new_hot = [r for r in (res.get("hot_rows") or []) if r["code"] not in known_codes]
+            new_hot = []
+            seen_new = set()
+            for r in (res.get("hot_rows") or []):
+                if r["code"] not in known_codes and r["code"] not in seen_new:
+                    seen_new.add(r["code"])
+                    new_hot.append(r)
             if new_hot:
                 sp["crowd_codes"] = list(known_codes | {r["code"] for r in new_hot})
                 changed = True
-                names_str = "、".join(f"{r['name']}({r['crowd']:.1f}{'，资金流出' if (r['main_inflow'] or 0) < 0 else ''})" for r in new_hot[:5])
+                names_str = "、".join(f"{r['board_name']}({r['crowd']:.1f}{'，资金流出' if (r['main_inflow'] or 0) < 0 else ''})" for r in new_hot[:5])
                 more = f" 等{len(new_hot)}个" if len(new_hot) > 5 else ""
                 msg = f"[{datetime.now().strftime('%m-%d %H:%M:%S')}] 【板块拥挤变盘预警】{names_str}{more} 达到过度拥挤阈值(≥{sp['crowd_threshold']:g})，筹码拥挤易变盘，注意高位分歧/减仓节奏。"
                 self._alert_history.append(msg)
