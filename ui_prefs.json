@@ -1,0 +1,11 @@
+{
+  "index_bar_collapsed": true,
+  "strategy_alerts": {
+    "add_on": true,
+    "cut_on": false,
+    "muted": true,
+    "turnover_wan": 1.4,
+    "last_add_sig": "",
+    "last_cut_sig": ""
+  }
+}

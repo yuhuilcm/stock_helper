@@ -1,0 +1,11 @@
+[
+  {"sector_name":"半导体","sector_code":"BK1036","etf_code":"512480","etf_secid":"1.512480","etf_name":"半导体ETF"},
+  {"sector_name":"证券","sector_code":"BK0473","etf_code":"512880","etf_secid":"1.512880","etf_name":"证券ETF"},
+  {"sector_name":"银行","sector_code":"BK0475","etf_code":"512800","etf_secid":"1.512800","etf_name":"银行ETF"},
+  {"sector_name":"航天航空","sector_code":"BK0480","etf_code":"512660","etf_secid":"1.512660","etf_name":"军工ETF"},
+  {"sector_name":"电池","sector_code":"BK1033","etf_code":"159755","etf_secid":"0.159755","etf_name":"电池ETF"},
+  {"sector_name":"光伏设备","sector_code":"BK1031","etf_code":"515790","etf_secid":"1.515790","etf_name":"光伏ETF"},
+  {"sector_name":"通信设备","sector_code":"BK0448","etf_code":"515880","etf_secid":"1.515880","etf_name":"通信ETF"},
+  {"sector_name":"有色金属","sector_code":"BK0478","etf_code":"512400","etf_secid":"1.512400","etf_name":"有色金属ETF"},
+  {"sector_name":"煤炭行业","sector_code":"BK0437","etf_code":"515220","etf_secid":"0.515220","etf_name":"煤炭ETF"}
+]

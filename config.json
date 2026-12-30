@@ -1,0 +1,20 @@
+{
+  "refresh_minutes": 10,
+  "request_timeout_seconds": 20,
+  "quote_refresh_seconds": 1,
+  "max_items_per_category": 40,
+  "feeds": [
+    {
+      "category": "经济",
+      "query": "(全球经济 OR 中国经济 OR 美联储 OR 央行 OR 通胀 OR 汇率 OR 国际贸易) when:2d"
+    },
+    {
+      "category": "军事",
+      "query": "(军事 OR 国防 OR 战争 OR 冲突 OR 导弹 OR 军舰) when:2d"
+    },
+    {
+      "category": "金融",
+      "query": "(金融 OR 股市 OR A股 OR 港股 OR 美股 OR 银行 OR 保险 OR 债券 OR 汇率) when:2d"
+    }
+  ]
+}
